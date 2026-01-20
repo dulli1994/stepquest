@@ -16,9 +16,8 @@
         "ACTIVITY_RECOGNITION",
         "android.permission.health.READ_STEPS",
         "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND",
-        "ACTIVITY_RECOGNITION",
-        "android.permission.health.READ_STEPS",
-        "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
@@ -58,7 +57,8 @@
           }
         }
       ],
-      "expo-audio"
+      "expo-audio",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true,
@@ -67,15 +67,12 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "a9aada37-20a6-4fed-8db6-c94e6ac96e6b"
+        "projectId": "c4679a33-43fa-427c-9a49-cac9ebf439a7"
       }
     },
-    "owner": "dauli94",
     "runtimeVersion": {
       "policy": "appVersion"
     },
-    "updates": {
-      "url": "https://u.expo.dev/c4679a33-43fa-427c-9a49-cac9ebf439a7"
-    }
+    "owner": "kokovogel"
   }
 }
