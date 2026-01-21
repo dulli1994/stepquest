@@ -20,16 +20,27 @@ export default function TabLayout() {
         }}
       />
 
+      {/* NEU: Buddy Tab */}
+      <Tabs.Screen
+        name="buddy"
+        options={{
+          title: "BUDDY",
+          tabBarIcon: ({ color, size }) => (
+            // "accessibility-outline" passt optisch sehr gut zu einem Buddy/Charakter
+            <Ionicons name="accessibility-outline" size={size} color={color} />
+          ),
+        }}
+      />
+
       <Tabs.Screen
         name="highscore"
         options={{
-          title: "HIGHSCORE",
+          title: "RANGLISTE",
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="trophy-outline" size={size} color={color} />
           ),
         }}
       />
-
 
       <Tabs.Screen
         name="erfolge"
@@ -50,8 +61,6 @@ export default function TabLayout() {
           ),
         }}
       />
-
-      
     </Tabs>
   );
 }
