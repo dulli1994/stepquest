@@ -1,8 +1,9 @@
 import { Ionicons } from "@expo/vector-icons";
+import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from "expo-linear-gradient";
 import { useFocusEffect } from "expo-router";
 import { collection, getDocs, orderBy, query } from "firebase/firestore";
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   RefreshControl,
@@ -13,13 +14,14 @@ import {
   View,
 } from "react-native";
 
+import { useToast } from "../../src/components/ToastProvider";
 import { getMyBest, getUser } from "../../src/services/db";
 import { auth, db } from "../../src/services/firebase";
 
-// ✅ Toast
-import { useToast } from "../../src/components/ToastProvider";
-
-// --- KONFIGURATION: BELOHNUNGEN ---
+/**
+ * Konfiguration: Belohnungen (lesbare Namen) pro Achievement-Teilstring.
+ * Diese Map dient nur der UI-Anzeige und ist nicht sicherheitskritisch.
+ */
 const UNLOCK_REWARDS: Record<string, string> = {
   spaziergang: "Kopfbedeckung: Blaue Cap",
   enthusiast: "Outfit: Blaues Shirt & Streifen",
@@ -42,17 +44,24 @@ type AchievementRow = Achievement & {
   remaining: number;
 };
 
+/**
+ * Klemmt eine Zahl auf den Bereich [0, 1].
+ */
 function clamp01(n: number) {
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(1, n));
 }
 
+/**
+ * Formatiert eine Zahl als positive Ganzzahl für die Anzeige.
+ */
 function formatInt(n: number) {
   return Math.max(0, Math.floor(Number.isFinite(n) ? n : 0)).toLocaleString("de-DE");
 }
 
 /**
- * Icon-Mapping für die Achievements
+ * Icon-Mapping für Achievements.
+ * Diese Heuristik ist rein für die UI und darf im Zweifel "fallbacken".
  */
 function getIconNameForAchievement(id: string): keyof typeof Ionicons.glyphMap {
   const key = (id || "").toLowerCase();
@@ -65,7 +74,7 @@ function getIconNameForAchievement(id: string): keyof typeof Ionicons.glyphMap {
 }
 
 /**
- * Hilfsfunktion: Prüft, ob für die Achievement-ID eine Belohnung hinterlegt ist.
+ * Prüft, ob für die Achievement-ID eine Belohnung hinterlegt ist.
  */
 function getRewardName(id: string): string | null {
   const lowerId = (id || "").toLowerCase();
@@ -73,73 +82,229 @@ function getRewardName(id: string): string | null {
   return foundKey ? UNLOCK_REWARDS[foundKey] : null;
 }
 
+/**
+ * Erfolge Screen
+ *
+ * Offline-Anforderung:
+ * - Bei fehlender Internetverbindung darf die App nicht abstürzen.
+ * - Statt technischer Fehlermeldungen wird eine benutzerfreundliche Meldung per Toast angezeigt.
+ * - Der Screen muss offline nicht funktionieren, soll aber stabil bleiben.
+ */
 export default function Erfolge() {
   const { showToast } = useToast();
 
+  /**
+   * Online-State:
+   * Best effort Netzwerkstatus, um Firestore-Zugriffe bei Offline zu vermeiden.
+   */
+  const [isOnline, setIsOnline] = useState(true);
+
+  /**
+   * UI-States:
+   * - loading: initiales Laden
+   * - refreshing: Pull-to-refresh
+   */
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
+  /**
+   * Daten:
+   * - myBest: persönlicher Bestwert
+   * - unlocked: Set der freigeschalteten Achievement-IDs
+   * - achievements: Definitionen aus Firestore
+   */
   const [myBest, setMyBest] = useState(0);
   const [unlocked, setUnlocked] = useState<Set<string>>(new Set());
   const [achievements, setAchievements] = useState<Achievement[]>([]);
+
+  /**
+   * errorMsg:
+   * Benutzerfreundlicher UI-Text (zusätzlich zum Toast), falls Laden nicht möglich ist.
+   */
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  async function load() {
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
+  /**
+   * Mounted-Guard:
+   * Verhindert setState nach Unmount.
+   */
+  const isMountedRef = useRef(true);
 
-    setErrorMsg(null);
+  /**
+   * Load-Token:
+   * Verhindert Race Conditions, wenn mehrere Loads hintereinander laufen.
+   */
+  const loadSeqRef = useRef(0);
+
+  /**
+   * Netzwerkstatus initialisieren und abonnieren.
+   */
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    NetInfo.fetch()
+      .then((state) => {
+        const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+        if (isMountedRef.current) setIsOnline(online);
+      })
+      .catch(() => {
+        if (isMountedRef.current) setIsOnline(true);
+      });
+
+    const unsub = NetInfo.addEventListener((state) => {
+      const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+      if (isMountedRef.current) setIsOnline(online);
+    });
+
+    return () => {
+      isMountedRef.current = false;
+      unsub();
+    };
+  }, []);
+
+  /**
+   * Übersetzt typische Netzwerk-/Firestore-Fehler in benutzerfreundliche Texte.
+   * Wir zeigen absichtlich keine technischen Details.
+   */
+  const showLoadErrorToast = useCallback(
+    (kind: "offline" | "load" | "refresh") => {
+      if (kind === "offline") {
+        showToast({
+          type: "info",
+          title: "Keine Internetverbindung",
+          message: "Erfolge können ohne Internet nicht aktualisiert werden.",
+        });
+        return;
+      }
+
+      if (kind === "refresh") {
+        showToast({
+          type: "error",
+          title: "Aktualisieren fehlgeschlagen",
+          message: "Erfolge konnten nicht aktualisiert werden. Bitte versuche es später erneut.",
+        });
+        return;
+      }
+
+      showToast({
+        type: "error",
+        title: "Laden fehlgeschlagen",
+        message: "Erfolge konnten nicht geladen werden. Bitte versuche es später erneut.",
+      });
+    },
+    [showToast]
+  );
+
+  /**
+   * Lädt alle notwendigen Daten:
+   * 1) Achievement-Definitionen (Firestore Collection "achievements")
+   * 2) User unlockedAchievementIds (users/{uid})
+   * 3) Persönlicher Bestwert (scores/{uid} o. ä., je nach Service-Implementierung)
+   *
+   * Wichtig:
+   * - Bei Offline wird kein Firestore-Zugriff ausgeführt.
+   * - Race Conditions werden über loadSeqRef vermieden.
+   */
+  const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
+      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      setErrorMsg("Du bist nicht eingeloggt.");
+      return;
+    }
+
+    // Offline: kein Request, kein Crash, freundlicher Hinweis.
+    if (!isOnline) {
+      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      setErrorMsg("Keine Internetverbindung. Bitte verbinde dich mit dem Internet und versuche es erneut.");
+      showLoadErrorToast("offline");
+      return;
+    }
+
+    // errorMsg vor dem Laden zurücksetzen (damit man nach einem Fehler wieder sauber starten kann).
+    if (isMountedRef.current && loadSeqRef.current === seq) setErrorMsg(null);
 
     // 1) Achievement-Definitionen laden
     const q = query(collection(db, "achievements"), orderBy("stepsRequired", "asc"));
     const snap = await getDocs(q);
+
     const defs: Achievement[] = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as any),
     }));
+
+    if (!isMountedRef.current || loadSeqRef.current !== seq) return;
     setAchievements(defs);
 
     // 2) User unlockedAchievementIds laden
     const user = await getUser(uid);
-    const unlockedIds = (user as any)?.unlockedAchievementIds ?? [];
+    const unlockedIds = Array.isArray((user as any)?.unlockedAchievementIds)
+      ? ((user as any).unlockedAchievementIds as string[])
+      : [];
+
+    if (!isMountedRef.current || loadSeqRef.current !== seq) return;
     setUnlocked(new Set<string>(unlockedIds));
 
     // 3) Fortschritt: Bestwert (Tag)
     const best = await getMyBest(uid);
-    setMyBest(best);
-  }
 
-  async function initialLoad() {
+    if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+    setMyBest(best);
+  }, [isOnline, showLoadErrorToast]);
+
+  /**
+   * Initial Load:
+   * - Setzt loading
+   * - Ruft loadAll auf
+   * - Fehler werden abgefangen und benutzerfreundlich gemeldet
+   */
+  const initialLoad = useCallback(async () => {
     setLoading(true);
     try {
-      await load();
-    } catch (e) {
-      console.log("Erfolge load() Fehler:", e);
-      setErrorMsg("Konnte Erfolge nicht laden. Bitte erneut versuchen.");
+      await loadAll();
+    } catch {
+      if (!isMountedRef.current) return;
+      setErrorMsg("Erfolge konnten nicht geladen werden. Bitte versuche es später erneut.");
+      showLoadErrorToast("load");
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) setLoading(false);
     }
-  }
+  }, [loadAll, showLoadErrorToast]);
 
-  async function onRefresh() {
+  /**
+   * Pull-to-refresh:
+   * - Setzt refreshing
+   * - Ruft loadAll auf
+   * - Fehler werden abgefangen und benutzerfreundlich gemeldet
+   */
+  const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await load();
-    } catch (e) {
-      console.log("Erfolge refresh Fehler:", e);
-      setErrorMsg("Konnte Erfolge nicht aktualisieren.");
+      await loadAll();
+    } catch {
+      if (!isMountedRef.current) return;
+      setErrorMsg("Erfolge konnten nicht aktualisiert werden. Bitte versuche es später erneut.");
+      showLoadErrorToast("refresh");
     } finally {
-      setRefreshing(false);
+      if (isMountedRef.current) setRefreshing(false);
     }
-  }
+  }, [loadAll, showLoadErrorToast]);
 
+  /**
+   * Fokus-Refresh:
+   * Lädt jedes Mal neu, wenn der Tab betreten wird.
+   * Promise wird abgefangen, um unhandled rejections zu vermeiden.
+   */
   useFocusEffect(
     useCallback(() => {
-      initialLoad();
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [])
+      initialLoad().catch(() => {});
+    }, [initialLoad])
   );
 
+  /**
+   * Berechnet die UI-Zeilen aus Definitionen, Unlocks und Bestwert.
+   */
   const rows: AchievementRow[] = useMemo(() => {
     const best = myBest;
 
@@ -152,7 +317,7 @@ export default function Erfolge() {
       return { ...a, isUnlocked, pct, remaining };
     });
 
-    // Sortierung: Erst freigeschaltet, dann pct, dann steps
+    // Sortierung: Erst freigeschaltet, dann Fortschritt, dann stepsRequired.
     mapped.sort((x, y) => {
       if (x.isUnlocked !== y.isUnlocked) return x.isUnlocked ? -1 : 1;
       if (!x.isUnlocked && !y.isUnlocked && y.pct !== x.pct) return y.pct - x.pct;
@@ -177,6 +342,9 @@ export default function Erfolge() {
   const totalCount = rows.length;
   const unlockedRatio = totalCount > 0 ? unlockedCount / totalCount : 0;
 
+  /**
+   * Loading UI
+   */
   if (loading) {
     return (
       <View style={styles.center}>
@@ -194,7 +362,7 @@ export default function Erfolge() {
         sections={sections}
         keyExtractor={(item) => item.id}
         stickySectionHeadersEnabled={false}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => onRefresh().catch(() => {})} />}
         contentContainerStyle={styles.listContent}
         ListHeaderComponent={
           <View>
@@ -229,22 +397,15 @@ export default function Erfolge() {
           const iconName = getIconNameForAchievement(item.id);
           const rewardName = getRewardName(item.id);
 
-          // ✅ Toast-Text: Item-IDs anzeigen (schön)
-          const ids = (item.unlockItemIds ?? []).filter(Boolean);
+          // Item-IDs sauber für den Toast zusammenstellen.
+          const ids = (item.unlockItemIds ?? []).filter((x) => typeof x === "string" && x.trim().length > 0);
           const shown = ids.slice(0, 3);
           const rest = ids.length - shown.length;
 
           const itemsText =
-            ids.length === 0
-              ? "Keine Items"
-              : rest > 0
-                ? `${shown.join(" · ")}  +${rest}`
-                : shown.join(" · ");
+            ids.length === 0 ? "Keine Items" : rest > 0 ? `${shown.join(" · ")}  +${rest}` : shown.join(" · ");
 
-          const statusText = item.isUnlocked
-            ? "Freigeschaltet ✅"
-            : `Noch ${formatInt(item.remaining)} Schritte`;
-
+          const statusText = item.isUnlocked ? "Freigeschaltet" : `Noch ${formatInt(item.remaining)} Schritte`;
           const toastTitle = item.title?.trim() ? item.title.trim() : "Achievement";
 
           return (
@@ -254,7 +415,7 @@ export default function Erfolge() {
                 showToast({
                   type: item.isUnlocked ? "success" : "info",
                   title: toastTitle,
-                  message: `🎁 ${itemsText} — ${statusText}`,
+                  message: `${itemsText} — ${statusText}`,
                 });
               }}
             >

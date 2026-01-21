@@ -67,12 +67,12 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "c4679a33-43fa-427c-9a49-cac9ebf439a7"
+        "projectId": "cb803ce5-2f83-4064-abd4-a43370b28c22"
       }
     },
     "runtimeVersion": {
       "policy": "appVersion"
     },
-    "owner": "kokovogel"
+    "owner": "stepquest-org"
   }
 }
