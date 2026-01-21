@@ -1,98 +1,271 @@
 import { Ionicons } from "@expo/vector-icons";
+import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from "expo-linear-gradient";
 import { router } from "expo-router";
-import React, { useEffect, useMemo, useState } from "react";
-import { Alert, Keyboard, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Alert,
+  Keyboard,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 
+import { showToast } from "../../src/components/ToastProvider";
 import { logout } from "../../src/services/auth";
-import { getCurrentStreak, getDailyGoal, setDailyGoal } from "../../src/services/db";
+import { getCurrentStreak, getDailyGoal, getUser, setDailyGoal } from "../../src/services/db";
 import { auth } from "../../src/services/firebase";
 
+/**
+ * Begrenzt eine Zahl auf einen Wertebereich.
+ */
 function clamp(n: number, min: number, max: number) {
   return Math.max(min, Math.min(max, n));
 }
 
 export default function Profil() {
+  /**
+   * Aktueller User (Auth).
+   */
   const uid = auth.currentUser?.uid ?? null;
   const userEmail = auth.currentUser?.email ?? "User";
 
+  /**
+   * Limits für das tägliche Schrittziel.
+   */
   const MIN_GOAL = 100;
   const MAX_GOAL = 50000;
 
+  /**
+   * UI-States.
+   */
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  /**
+   * Username aus Firestore (users/{uid}.username).
+   * Fallback: "User"
+   */
+  const [username, setUsername] = useState<string>("User");
+
+  /**
+   * Streak aus Firestore (nur Anzeige).
+   */
   const [streak, setStreak] = useState(0);
 
+  /**
+   * Ziel-Wert (zuständig für Anzeige) + Textinput-Value (für Editierung).
+   */
   const [goal, setGoal] = useState<number>(10000);
   const [goalInput, setGoalInput] = useState<string>("10000");
   const [isEditingGoal, setIsEditingGoal] = useState(false);
 
+  /**
+   * Online-State:
+   * Best effort Netzwerkerkennung, um Firestore-Zugriffe bei Offline zu vermeiden.
+   */
+  const [isOnline, setIsOnline] = useState(true);
+
+  /**
+   * Mounted-Guard:
+   * Verhindert setState nach Unmount.
+   */
+  const isMountedRef = useRef(true);
+
+  /**
+   * Sequenznummer für load(), um Race Conditions bei schnellen Renders/Navigation zu vermeiden.
+   */
+  const loadSeqRef = useRef(0);
+
+  /**
+   * Formatierte Anzeige des Ziels.
+   */
   const goalPretty = useMemo(() => goal.toLocaleString("de-DE"), [goal]);
 
-  async function load() {
+  /**
+   * Netzwerkstatus initialisieren und abonnieren.
+   */
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    NetInfo.fetch()
+      .then((state) => {
+        const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+        if (isMountedRef.current) setIsOnline(online);
+      })
+      .catch(() => {
+        // Falls NetInfo fehlschlägt, bleiben wir konservativ bei "online".
+        if (isMountedRef.current) setIsOnline(true);
+      });
+
+    const unsub = NetInfo.addEventListener((state) => {
+      const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+      if (isMountedRef.current) setIsOnline(online);
+    });
+
+    return () => {
+      isMountedRef.current = false;
+      unsub();
+    };
+  }, []);
+
+  /**
+   * Lädt Profil-Daten (Username + Daily Goal + Streak) aus Firestore.
+   * Bei Offline wird kein Firestore-Zugriff ausgeführt und es wird nur informiert.
+   */
+  const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+
     if (!uid) {
-      setLoading(false);
+      if (isMountedRef.current && loadSeqRef.current === seq) setLoading(false);
       return;
     }
+
+    // Offline: nicht crashen, nicht laden, freundlich informieren.
+    if (!isOnline) {
+      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+
+      setLoading(false);
+      showToast({
+        type: "info",
+        title: "Keine Internetverbindung",
+        message: "Profil-Daten können ohne Internet nicht aktualisiert werden.",
+      });
+      return;
+    }
+
     try {
-      setLoading(true);
-      const [g, s] = await Promise.all([
-        getDailyGoal(uid),
-        getCurrentStreak(uid)
-      ]);
-      
+      if (isMountedRef.current && loadSeqRef.current === seq) setLoading(true);
+
+      const [g, s, u] = await Promise.all([getDailyGoal(uid), getCurrentStreak(uid), getUser(uid)]);
+
+      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+
       const clamped = clamp(Math.round(g), MIN_GOAL, MAX_GOAL);
       setGoal(clamped);
       setGoalInput(String(clamped));
       setStreak(s);
-    } catch (e) {
-      console.log("Load error:", e);
-    } finally {
-      setLoading(false);
-    }
-  }
 
-  async function onSave() {
+      const uname = (u as any)?.username;
+      setUsername(typeof uname === "string" && uname.trim().length > 0 ? uname.trim() : "User");
+    } catch {
+      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+
+      showToast({
+        type: "error",
+        title: "Laden fehlgeschlagen",
+        message: "Profil-Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+      });
+    } finally {
+      if (isMountedRef.current && loadSeqRef.current === seq) setLoading(false);
+    }
+  }, [uid, isOnline, MIN_GOAL, MAX_GOAL]);
+
+  /**
+   * Speichert das tägliche Ziel in Firestore.
+   * Bei Offline wird der Save blockiert und eine freundliche Meldung angezeigt.
+   */
+  const onSave = useCallback(async () => {
     if (!uid) return;
-    const n = Number(goalInput);
-    if (isNaN(n) || n < MIN_GOAL || n > MAX_GOAL) {
-      Alert.alert("Ungültig", `Ziel muss zwischen ${MIN_GOAL} und ${MAX_GOAL} liegen.`);
+
+    // Offline: Speichern verhindern (kein Crash, freundlicher Toast).
+    if (!isOnline) {
+      showToast({
+        type: "info",
+        title: "Keine Internetverbindung",
+        message: "Das Ziel kann ohne Internet nicht gespeichert werden.",
+      });
       setGoalInput(String(goal));
       setIsEditingGoal(false);
+      Keyboard.dismiss();
+      return;
+    }
+
+    const n = Number(goalInput);
+
+    // Eingabe validieren, ohne technische Meldungen.
+    if (!Number.isFinite(n) || n < MIN_GOAL || n > MAX_GOAL) {
+      showToast({
+        type: "info",
+        title: "Ungültiges Ziel",
+        message: `Bitte gib ein Ziel zwischen ${MIN_GOAL} und ${MAX_GOAL} ein.`,
+      });
+      setGoalInput(String(goal));
+      setIsEditingGoal(false);
+      Keyboard.dismiss();
       return;
     }
 
     try {
       setSaving(true);
+
       await setDailyGoal(uid, n);
+
+      if (!isMountedRef.current) return;
+
       setGoal(n);
       setIsEditingGoal(false);
       Keyboard.dismiss();
-    } catch (e) {
-      Alert.alert("Fehler", "Speichern fehlgeschlagen.");
+
+      showToast({
+        type: "success",
+        title: "Gespeichert",
+        message: "Dein tägliches Schrittziel wurde aktualisiert.",
+      });
+    } catch {
+      showToast({
+        type: "error",
+        title: "Speichern fehlgeschlagen",
+        message: "Dein Ziel konnte nicht gespeichert werden. Bitte versuche es später erneut.",
+      });
     } finally {
-      setSaving(false);
+      if (isMountedRef.current) setSaving(false);
     }
-  }
+  }, [uid, isOnline, goalInput, goal, MIN_GOAL, MAX_GOAL]);
 
-  async function onLogout() {
-    Alert.alert("Abmelden", "Möchtest du dich wirklich ausloggen?", [
+  /**
+   * Logout:
+   * - Zeigt eine Bestätigung (UI-Dialog).
+   */
+  const onLogout = useCallback(() => {
+    Alert.alert("Abmelden", "Möchtest du dich wirklich abmelden?", [
       { text: "Abbrechen", style: "cancel" },
-      { text: "Logout", style: "destructive", onPress: async () => {
-          await logout();
-          router.replace("/login");
-      }}
+      {
+        text: "Logout",
+        style: "destructive",
+        onPress: async () => {
+          try {
+            await logout();
+            router.replace("/(auth)/login");
+          } catch {
+            showToast({
+              type: "error",
+              title: "Abmelden fehlgeschlagen",
+              message: "Bitte versuche es später erneut.",
+            });
+          }
+        },
+      },
     ]);
-  }
+  }, []);
 
+  /**
+   * Initialer Load (und bei UID-Wechsel).
+   */
   useEffect(() => {
     load().catch(() => {});
-  }, [uid]);
+  }, [load]);
+
+  const goalDisplayText = saving ? "..." : goalPretty;
 
   return (
     <ScrollView style={styles.container} showsVerticalScrollIndicator={false}>
       <View style={styles.headerSpacer} />
-      
+
       {/* Profil Header Card */}
       <LinearGradient colors={["#5b72ff", "#8b5cf6"]} style={styles.heroCard}>
         <View style={styles.profileInfo}>
@@ -100,7 +273,7 @@ export default function Profil() {
             <Ionicons name="person" size={40} color="white" />
           </View>
           <View>
-            <Text style={styles.userName}>User</Text>
+            <Text style={styles.userName}>{loading ? "..." : username}</Text>
             <Text style={styles.userEmail}>{userEmail}</Text>
           </View>
         </View>
@@ -117,7 +290,7 @@ export default function Profil() {
           </View>
           <View style={styles.statDivider} />
           <View style={styles.statItem}>
-            <Text style={styles.statValue}>{streak}</Text>
+            <Text style={styles.statValue}>{loading ? "..." : streak}</Text>
             <Text style={styles.statLabel}>Serie</Text>
           </View>
         </View>
@@ -126,7 +299,6 @@ export default function Profil() {
       {/* Persönliche Einstellungen */}
       <Text style={styles.sectionTitle}>Persönliche Einstellungen</Text>
       <View style={styles.settingsGroup}>
-        {/* Fix: "as any" verhindert die rote Markierung */}
         <Pressable style={styles.settingItem} onPress={() => router.push("/buddy" as any)}>
           <View style={styles.settingIconText}>
             <Ionicons name="person-circle-outline" size={22} color="#475569" />
@@ -140,6 +312,7 @@ export default function Profil() {
             <Ionicons name="locate-outline" size={22} color="#475569" />
             <Text style={styles.settingLabel}>Tägliches Schrittziel</Text>
           </View>
+
           {isEditingGoal ? (
             <View style={styles.inputRow}>
               <TextInput
@@ -149,13 +322,15 @@ export default function Profil() {
                 keyboardType="number-pad"
                 autoFocus
                 maxLength={5}
-                onBlur={onSave}
-                onSubmitEditing={onSave}
+                editable={!saving}
+                onBlur={() => onSave().catch(() => {})}
+                onSubmitEditing={() => onSave().catch(() => {})}
+                accessibilityLabel="Tägliches Schrittziel Eingabefeld"
               />
             </View>
           ) : (
-            <Pressable onPress={() => setIsEditingGoal(true)}>
-              <Text style={styles.goalText}>{goalPretty}</Text>
+            <Pressable onPress={() => setIsEditingGoal(true)} disabled={saving}>
+              <Text style={styles.goalText}>{goalDisplayText}</Text>
             </Pressable>
           )}
         </View>
@@ -201,7 +376,7 @@ export default function Profil() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
   headerSpacer: { height: 60 },
-  
+
   heroCard: {
     marginHorizontal: 20,
     borderRadius: 24,
@@ -214,27 +389,85 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 4 },
   },
   profileInfo: { flexDirection: "row", alignItems: "center", gap: 16, marginBottom: 24 },
-  avatarCircle: { width: 64, height: 64, borderRadius: 32, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
+  avatarCircle: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: "rgba(255,255,255,0.2)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
   userName: { fontSize: 22, fontWeight: "900", color: "white" },
   userEmail: { fontSize: 14, color: "rgba(255,255,255,0.8)" },
-  
-  statsRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingTop: 16, borderTopWidth: 1, borderTopColor: "rgba(255,255,255,0.1)" },
+
+  statsRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingTop: 16,
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255,255,255,0.1)",
+  },
   statItem: { alignItems: "center", flex: 1 },
   statValue: { fontSize: 20, fontWeight: "900", color: "white" },
   statLabel: { fontSize: 12, color: "rgba(255,255,255,0.7)", marginTop: 2 },
   statDivider: { width: 1, height: 24, backgroundColor: "rgba(255,255,255,0.2)" },
 
-  sectionTitle: { fontSize: 13, fontWeight: "800", color: "#64748b", marginLeft: 24, marginBottom: 12, textTransform: "uppercase", letterSpacing: 0.5 },
-  settingsGroup: { backgroundColor: "white", marginHorizontal: 20, borderRadius: 20, paddingHorizontal: 16, marginBottom: 24, borderWidth: 1, borderColor: "#f1f5f9", elevation: 2, shadowColor: "#000", shadowOpacity: 0.05, shadowRadius: 5, shadowOffset: { width: 0, height: 2 } },
-  settingItem: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 18, borderBottomWidth: 1, borderBottomColor: "#f1f5f9" },
+  sectionTitle: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: "#64748b",
+    marginLeft: 24,
+    marginBottom: 12,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  settingsGroup: {
+    backgroundColor: "white",
+    marginHorizontal: 20,
+    borderRadius: 20,
+    paddingHorizontal: 16,
+    marginBottom: 24,
+    borderWidth: 1,
+    borderColor: "#f1f5f9",
+    elevation: 2,
+    shadowColor: "#000",
+    shadowOpacity: 0.05,
+    shadowRadius: 5,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  settingItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 18,
+    borderBottomWidth: 1,
+    borderBottomColor: "#f1f5f9",
+  },
   noBorder: { borderBottomWidth: 0 },
   settingIconText: { flexDirection: "row", alignItems: "center", gap: 12 },
   settingLabel: { fontSize: 15, fontWeight: "600", color: "#1e293b" },
-  
+
   goalText: { fontSize: 15, fontWeight: "800", color: "#5b72ff" },
-  inlineInput: { fontSize: 15, fontWeight: "800", color: "#5b72ff", borderBottomWidth: 2, borderBottomColor: "#5b72ff", minWidth: 60, textAlign: "right", padding: 0 },
+  inlineInput: {
+    fontSize: 15,
+    fontWeight: "800",
+    color: "#5b72ff",
+    borderBottomWidth: 2,
+    borderBottomColor: "#5b72ff",
+    minWidth: 60,
+    textAlign: "right",
+    padding: 0,
+  },
   inputRow: { flexDirection: "row", alignItems: "center" },
 
-  logoutButton: { marginHorizontal: 20, marginTop: 10, paddingVertical: 16, borderRadius: 20, backgroundColor: "#fee2e2", alignItems: "center" },
+  logoutButton: {
+    marginHorizontal: 20,
+    marginTop: 10,
+    paddingVertical: 16,
+    borderRadius: 20,
+    backgroundColor: "#fee2e2",
+    alignItems: "center",
+  },
   logoutButtonText: { color: "#ef4444", fontWeight: "800", fontSize: 15 },
 });

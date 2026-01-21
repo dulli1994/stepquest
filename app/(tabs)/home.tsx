@@ -1,9 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from "expo-linear-gradient";
 import { useFocusEffect } from "expo-router";
 import { Pedometer } from "expo-sensors";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   AppState,
@@ -27,16 +28,21 @@ import {
 } from "../../src/services/db";
 import { auth } from "../../src/services/firebase";
 import { readTodayStepsFromHealthConnect } from "../../src/services/healthConnect";
-
-// ✅ Daily-Goal Feedback (Sound+Vibration)
 import { playDailyGoalReachedFeedback } from "../../src/services/feedback";
-
-// ✅ Toast
 import { useToast } from "../../src/components/ToastProvider";
 
+/**
+ * AsyncStorage Keys:
+ * - STORAGE_DAY_KEY / STORAGE_STEPS_KEY müssen zu anderen Stellen (z. B. BackgroundTask) passen.
+ * - STORAGE_GOAL_KEY dient als lokaler Cache, damit die UI auch ohne Firestore sauber bleibt.
+ */
 const STORAGE_DAY_KEY = "stepquest.today.dayKey";
 const STORAGE_STEPS_KEY = "stepquest.today.steps";
+const STORAGE_GOAL_KEY = "stepquest.today.cachedGoal";
 
+/**
+ * Hilfsfunktion: Tages-Key im Format YYYY-MM-DD.
+ */
 function getDayKey(d: Date) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -44,12 +50,18 @@ function getDayKey(d: Date) {
   return `${y}-${m}-${day}`;
 }
 
+/**
+ * Hilfsfunktion: Start des Tages (00:00:00.000).
+ */
 function getStartOfDay(d: Date) {
   const start = new Date(d);
   start.setHours(0, 0, 0, 0);
   return start;
 }
 
+/**
+ * Labels für die letzten 7 Tage (Anzeige im Diagramm).
+ */
 function getLast7DaysLabels() {
   const days = ["S", "M", "D", "M", "D", "F", "S"];
   const labels: string[] = [];
@@ -61,54 +73,191 @@ function getLast7DaysLabels() {
   return labels;
 }
 
+/**
+ * Begrenzung eines Zahlenwerts auf einen Wertebereich.
+ */
 function clamp(n: number, min: number, max: number) {
   return Math.max(min, Math.min(max, n));
 }
 
+/**
+ * Home Screen
+ *
+ * Ziel der Offline-Anforderung:
+ * - Keine Crashes bei Internetverlust.
+ * - Benutzerfreundliche Meldungen (Toast) statt technischer Firebase-Fehler.
+ * - Offline muss die App nicht voll funktionieren, aber sauber reagieren.
+ *
+ * In diesem Screen passieren die meisten Reads/Writes (Goal, weekly, streak, dailySteps, highscore, achievements).
+ * Daher:
+ * - Netzwerkstatus per NetInfo verfolgen
+ * - Firestore-Aufrufe bei Offline vermeiden
+ * - Fehler abfangen und sinnvoll kommunizieren
+ */
 export default function Home() {
-  const { showToast } = useToast(); // ✅ Toast Hook
+  /**
+   * Toast-Funktion aus dem globalen Provider.
+   */
+  const { showToast } = useToast();
 
+  /**
+   * Netzwerkstatus:
+   * Best effort Erkennung über NetInfo.
+   * Wichtig: Bei Offline werden Firestore Calls vermieden.
+   */
+  const [isOnline, setIsOnline] = useState(true);
+
+  /**
+   * UI-State und Daten-State.
+   */
   const [steps, setSteps] = useState(0);
   const [showBatteryHint, setShowBatteryHint] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  // ✅ Neu: Speichert auch die rohen Schrittzahlen für die Anzeige beim Klick
+  /**
+   * Wochen-Daten (für Diagramm):
+   * - weeklySteps: rohe Schrittzahlen
+   * - weeklyHeights: prozentuale Höhen (0..100)
+   * - weekLabels: Wochentags-Kürzel
+   */
   const [weeklySteps, setWeeklySteps] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
   const [weeklyHeights, setWeeklyHeights] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
   const [weekLabels, setWeekLabels] = useState<string[]>(getLast7DaysLabels());
 
-  // ✅ Neu: Welcher Balken wurde angeklickt? (Index)
+  /**
+   * Auswahl im Diagramm (Tooltip).
+   */
   const [selectedBarIndex, setSelectedBarIndex] = useState<number | null>(null);
 
+  /**
+   * Streak-Anzeige.
+   */
   const [streakDays, setStreakDays] = useState(0);
 
-  // ✅ Goal dynamisch
+  /**
+   * Daily Goal:
+   * - goal: State für die UI
+   * - goalRef: aktueller Goal-Wert für Berechnungen in Callbacks
+   * - goalReadyRef: signalisiert, ob Goal sauber geladen ist (aus Firestore oder Cache)
+   */
   const [goal, setGoal] = useState(10000);
   const goalRef = useRef(10000);
   const goalReadyRef = useRef(false);
 
+  /**
+   * Refs für schnelle Updates ohne Re-Render:
+   * - stepsRef: aktueller Schrittstand
+   * - dayKeyRef: aktueller Tag (YYYY-MM-DD)
+   * - startOfDayRef: Startdatum für iOS StepCount Query
+   */
   const stepsRef = useRef(0);
-  const progress = Math.min(steps / goal, 1);
+  const dayKeyRef = useRef<string>(getDayKey(new Date()));
+  const startOfDayRef = useRef<Date>(getStartOfDay(new Date()));
 
+  /**
+   * Sensor-Handling:
+   * - pedometerSubRef: Subscription von watchStepCount
+   * - pollingTimerRef: Timer für periodische Checks
+   */
   const pedometerSubRef = useRef<{ remove: () => void } | null>(null);
   const pollingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const dayKeyRef = useRef<string>(getDayKey(new Date()));
-  const startOfDayRef = useRef<Date>(getStartOfDay(new Date()));
+  /**
+   * Stabilität / Plausibilitäts-Logik:
+   * - lastSensorStepsRef: letzter Sensorwert, um Delta zu berechnen
+   * - lastAnyUpdateMsRef: wann zuletzt irgendein Update kam (Sensor oder System)
+   * - lastSystemStepsRef / lastSystemChangedMsRef: um stagnierende Systemwerte zu erkennen (iOS)
+   */
   const lastSensorStepsRef = useRef<number | null>(null);
   const lastAnyUpdateMsRef = useRef<number>(Date.now());
   const lastSystemStepsRef = useRef<number | null>(null);
   const lastSystemChangedMsRef = useRef<number>(0);
 
+  /**
+   * Backend-Sync Drosselung:
+   * - lastSyncedStepsRef / lastSyncAtMsRef werden NUR nach erfolgreichem Sync aktualisiert,
+   *   damit Fehler/Offline nicht zu "stillen" Sync-Ausfällen führen.
+   */
   const lastSyncedStepsRef = useRef(0);
   const lastSyncAtMsRef = useRef(0);
+
+  /**
+   * Offline-Toast Drosselung:
+   * Verhindert, dass bei häufigen Events (z. B. syncBackendIfNeeded) permanent Toasts erscheinen.
+   */
+  const lastOfflineToastMsRef = useRef(0);
+
+  /**
+   * Konfiguration:
+   * - SYNC_INTERVAL_MS: spätestens alle X ms versuchen zu syncen
+   * - SYNC_MIN_STEP_DELTA: oder bei X Schritten Delta
+   * - POLL_INTERVAL_MS: iOS / Resubscribe Polling
+   * - RESUBSCRIBE_AFTER_MS: wenn zu lange kein Sensor-Update, Subscription neu starten
+   */
   const SYNC_INTERVAL_MS = 30_000;
   const SYNC_MIN_STEP_DELTA = 300;
   const POLL_INTERVAL_MS = 2_000;
   const RESUBSCRIBE_AFTER_MS = 30_000;
 
-  async function loadGoal(): Promise<number> {
+  /**
+   * UI-Berechnungen:
+   * progress ist im Bereich 0..1.
+   */
+  const progress = useMemo(() => Math.min(steps / Math.max(1, goal), 1), [steps, goal]);
+
+  /**
+   * Netzwerkstatus initialisieren und abonnieren.
+   */
+  useEffect(() => {
+    let alive = true;
+
+    NetInfo.fetch()
+      .then((state) => {
+        const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+        if (alive) setIsOnline(online);
+      })
+      .catch(() => {
+        if (alive) setIsOnline(true);
+      });
+
+    const unsub = NetInfo.addEventListener((state) => {
+      const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+      if (alive) setIsOnline(online);
+    });
+
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, []);
+
+  /**
+   * Zeigt einen offline Hinweis (gedrosselt), um die UX ruhig zu halten.
+   */
+  const maybeShowOfflineToast = useCallback(
+    (message: string) => {
+      const now = Date.now();
+      if (now - lastOfflineToastMsRef.current < 10_000) return;
+      lastOfflineToastMsRef.current = now;
+
+      showToast({
+        type: "info",
+        title: "Keine Internetverbindung",
+        message,
+      });
+    },
+    [showToast]
+  );
+
+  /**
+   * Lädt das Daily Goal:
+   * - Wenn offline: aus Cache (AsyncStorage), falls vorhanden
+   * - Wenn online: aus Firestore und zusätzlich in Cache speichern
+   */
+  const loadGoal = useCallback(async (): Promise<number> => {
     const uid = auth.currentUser?.uid;
+
+    // Falls nicht eingeloggt: Standardwerte setzen.
     if (!uid) {
       goalReadyRef.current = false;
       goalRef.current = 10000;
@@ -116,6 +265,29 @@ export default function Home() {
       return 10000;
     }
 
+    // Cache versuchen (egal ob online/offline), damit UI stabil bleibt.
+    try {
+      const cached = await AsyncStorage.getItem(STORAGE_GOAL_KEY);
+      if (cached) {
+        const n = Number(cached);
+        if (Number.isFinite(n)) {
+          const clamped = clamp(Math.round(n), 100, 50000);
+          goalRef.current = clamped;
+          setGoal(clamped);
+          goalReadyRef.current = true;
+        }
+      }
+    } catch {
+      // Cache-Probleme sollen niemals den Screen crashen.
+    }
+
+    // Offline: keine Firestore-Abfrage.
+    if (!isOnline) {
+      goalReadyRef.current = true; // Goal ist zumindest aus Default/Cache vorhanden.
+      return goalRef.current;
+    }
+
+    // Online: Firestore als Quelle der Wahrheit.
     try {
       const gRaw = await getDailyGoal(uid);
       const g = clamp(Math.round(gRaw), 100, 50000);
@@ -124,81 +296,134 @@ export default function Home() {
       setGoal(g);
       goalReadyRef.current = true;
 
+      // Cache aktualisieren (best effort).
+      AsyncStorage.setItem(STORAGE_GOAL_KEY, String(g)).catch(() => {});
+
       return g;
-    } catch (e) {
-      console.log("Fehler beim Laden des Daily Goals:", e);
-      goalReadyRef.current = false;
+    } catch {
+      // Bei Fehler: kein Crash, vorhandenen Wert nutzen.
+      goalReadyRef.current = true;
       return goalRef.current;
     }
-  }
+  }, [isOnline]);
 
-  async function loadStreak() {
+  /**
+   * Lädt die aktuelle Streak.
+   * Offline: keine Firestore-Abfrage.
+   */
+  const loadStreak = useCallback(async () => {
     const uid = auth.currentUser?.uid;
     if (!uid) {
       setStreakDays(0);
       return;
     }
+
+    if (!isOnline) {
+      // Offline: bestehende Anzeige beibehalten, nur informieren (gedrosselt).
+      return;
+    }
+
     try {
       const s = await getCurrentStreak(uid);
       setStreakDays(s);
-    } catch (e) {
-      console.log("Fehler beim Laden der Streak:", e);
+    } catch {
+      // Fehler still abfangen; optional könnte man hier einmalig einen Toast zeigen.
     }
-  }
+  }, [isOnline]);
 
-  async function loadWeeklyData(goalForCalc = goalRef.current) {
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
+  /**
+   * Lädt Wochen-Daten (Firestore).
+   * Offline: keine Abfrage, UI bleibt stabil mit bestehenden Daten.
+   */
+  const loadWeeklyData = useCallback(
+    async (goalForCalc = goalRef.current) => {
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
 
-    try {
-      const data = await getWeeklySteps(uid);
+      if (!isOnline) {
+        // Offline: keine Firestore-Abfrage.
+        return;
+      }
 
-      setWeeklySteps(data);
+      try {
+        const data = await getWeeklySteps(uid);
 
-      const mappedHeights = data.map((s: number) => {
-        const p = (s / goalForCalc) * 100;
-        return p > 100 ? 100 : p;
-      });
+        setWeeklySteps(data);
 
-      setWeeklyHeights(mappedHeights);
-      setWeekLabels(getLast7DaysLabels());
-    } catch (e) {
-      console.log("Fehler beim Laden der Wochendaten:", e);
-    }
-  }
+        const mappedHeights = data.map((s: number) => {
+          const p = (s / Math.max(1, goalForCalc)) * 100;
+          return p > 100 ? 100 : p;
+        });
+
+        setWeeklyHeights(mappedHeights);
+        setWeekLabels(getLast7DaysLabels());
+      } catch {
+        // Fehler still abfangen; optional Toast möglich, aber besser nicht bei jeder Kleinigkeit.
+      }
+    },
+    [isOnline]
+  );
 
   /**
    * Steps setzen + lokal persistieren, und Backend ggf. synchronisieren.
-   * Wichtig: Goal-Reached Feedback kommt NUR aus syncBackendIfNeeded (einmalig).
+   *
+   * Wichtig:
+   * - Lokal speichern funktioniert offline.
+   * - Backend-Sync wird bei Offline übersprungen.
+   * - Feedback "Goal erreicht" soll nur bei erfolgreichem Backend-Write ausgelöst werden,
+   *   daher liegt das Feedback in syncBackendIfNeeded().
    */
-  function setStepsAndPersist(nextSteps: number, opts?: { forceSync?: boolean }) {
-    const prev = stepsRef.current;
-    const g = goalRef.current;
+  const setStepsAndPersist = useCallback(
+    (nextSteps: number, opts?: { forceSync?: boolean }) => {
+      const prev = stepsRef.current;
+      const g = goalRef.current;
 
-    setSteps(nextSteps);
-    stepsRef.current = nextSteps;
+      // UI und Ref aktualisieren.
+      setSteps(nextSteps);
+      stepsRef.current = nextSteps;
 
-    Promise.all([
-      AsyncStorage.setItem(STORAGE_DAY_KEY, dayKeyRef.current),
-      AsyncStorage.setItem(STORAGE_STEPS_KEY, String(nextSteps)),
-    ]).catch(() => {});
+      // Lokal speichern (best effort).
+      Promise.all([
+        AsyncStorage.setItem(STORAGE_DAY_KEY, dayKeyRef.current),
+        AsyncStorage.setItem(STORAGE_STEPS_KEY, String(nextSteps)),
+      ]).catch(() => {});
 
-    const uid = auth.currentUser?.uid;
-    const goalCrossed = Boolean(uid && goalReadyRef.current && prev < g && nextSteps >= g);
-    const force = Boolean(opts?.forceSync || goalCrossed);
+      const uid = auth.currentUser?.uid;
+      const goalCrossed = Boolean(uid && goalReadyRef.current && prev < g && nextSteps >= g);
+      const force = Boolean(opts?.forceSync || goalCrossed);
 
-    // ✅ Nur noch hier: Backend Sync (und dort ggf. Feedback/Toast)
-    syncBackendIfNeeded(nextSteps, force).catch(() => {});
-  }
+      // Backend-Sync (best effort).
+      syncBackendIfNeeded(nextSteps, force).catch(() => {});
+    },
+    []
+  );
 
-  async function onRefresh() {
+  /**
+   * Pull-to-refresh:
+   * - Offline: freundlich melden und abbrechen
+   * - Online: Goal, Weekly, Streak neu laden
+   */
+  const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    const g = await loadGoal();
-    await Promise.all([loadWeeklyData(g), loadStreak()]);
-    setRefreshing(false);
-  }
 
-  async function loadTodayFromStorage() {
+    try {
+      if (!isOnline) {
+        maybeShowOfflineToast("Aktualisieren ist offline nicht möglich. Bitte später erneut versuchen.");
+        return;
+      }
+
+      const g = await loadGoal();
+      await Promise.all([loadWeeklyData(g), loadStreak()]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [isOnline, loadGoal, loadWeeklyData, loadStreak, maybeShowOfflineToast]);
+
+  /**
+   * Lädt den heutigen Schrittstand aus dem lokalen Storage.
+   * - Wenn der Tag gewechselt hat oder Werte ungültig sind: Reset auf 0.
+   */
+  const loadTodayFromStorage = useCallback(async () => {
     const todayKey = getDayKey(new Date());
     dayKeyRef.current = todayKey;
     startOfDayRef.current = getStartOfDay(new Date());
@@ -217,6 +442,7 @@ export default function Home() {
       }
     }
 
+    // Reset für neuen Tag oder ungültige Daten.
     setSteps(0);
     stepsRef.current = 0;
 
@@ -224,9 +450,16 @@ export default function Home() {
       AsyncStorage.setItem(STORAGE_DAY_KEY, todayKey),
       AsyncStorage.setItem(STORAGE_STEPS_KEY, "0"),
     ]);
-  }
+  }, []);
 
-  async function checkMidnightResetIfNeeded() {
+  /**
+   * Prüft, ob ein Tageswechsel passiert ist.
+   * Wenn ja:
+   * - lokale Refs resetten
+   * - Schritte auf 0 setzen (lokal)
+   * - Backend-Sync nur dann versuchen, wenn online
+   */
+  const checkMidnightResetIfNeeded = useCallback(async () => {
     const nowKey = getDayKey(new Date());
     if (nowKey === dayKeyRef.current) return;
 
@@ -236,88 +469,133 @@ export default function Home() {
     lastSystemStepsRef.current = null;
     lastSystemChangedMsRef.current = 0;
 
-    // ✅ Tageswechsel: Reset sofort auch ins Backend syncen
+    // Tageswechsel: lokal resetten.
     setStepsAndPersist(0, { forceSync: true });
 
+    // Online: Daten neu laden.
     const g = await loadGoal();
-    loadWeeklyData(g);
-    loadStreak();
-  }
+    loadWeeklyData(g).catch(() => {});
+    loadStreak().catch(() => {});
+  }, [loadGoal, loadStreak, loadWeeklyData, setStepsAndPersist]);
 
-  async function syncBackendIfNeeded(currentSteps: number, force = false) {
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
+  /**
+   * Backend Sync:
+   * - Drosselung über Zeit und Step-Delta
+   * - Offline: sofort abbrechen (freundlich, gedrosselt)
+   * - lastSyncAt / lastSyncedSteps werden erst nach erfolgreichem Sync gesetzt
+   */
+  const syncBackendIfNeeded = useCallback(
+    async (currentSteps: number, force = false) => {
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
 
-    const nowMs = Date.now();
-    const msSinceLast = nowMs - lastSyncAtMsRef.current;
-    const stepDelta = currentSteps - lastSyncedStepsRef.current;
+      if (!isOnline) {
+        maybeShowOfflineToast("Deine Schritte werden lokal gespeichert und später synchronisiert.");
+        return;
+      }
 
-    const shouldSync = force || msSinceLast >= SYNC_INTERVAL_MS || stepDelta >= SYNC_MIN_STEP_DELTA;
-    if (!shouldSync) return;
+      const nowMs = Date.now();
+      const msSinceLast = nowMs - lastSyncAtMsRef.current;
+      const stepDelta = currentSteps - lastSyncedStepsRef.current;
 
-    lastSyncAtMsRef.current = nowMs;
-    lastSyncedStepsRef.current = currentSteps;
+      const shouldSync = force || msSinceLast >= SYNC_INTERVAL_MS || stepDelta >= SYNC_MIN_STEP_DELTA;
+      if (!shouldSync) return;
 
-    try {
-      // ✅ dailySteps + goalJustReached atomar (UND nur hier Feedback/Toast)
-      if (goalReadyRef.current) {
-        const res = await upsertDailyStepsAndDetectGoal(uid, currentSteps, goalRef.current);
-        if (res.goalJustReached) {
-          await playDailyGoalReachedFeedback();
+      try {
+        /**
+         * 1) Daily Steps + Goal-Reached Detection:
+         * upsertDailyStepsAndDetectGoal soll atomar den Tageswert speichern und erkennen,
+         * ob goalReached von false auf true gewechselt ist.
+         */
+        if (goalReadyRef.current) {
+          const res = await upsertDailyStepsAndDetectGoal(uid, currentSteps, goalRef.current);
+          if (res.goalJustReached) {
+            await playDailyGoalReachedFeedback();
+            showToast({
+              type: "success",
+              title: "Tagesziel erreicht",
+              message: `Du hast ${goalRef.current.toLocaleString("de-DE")} Schritte geschafft.`,
+            });
+          }
+        }
+
+        /**
+         * 2) Highscore:
+         * Transaction-safe Update, damit Race Conditions vermieden werden.
+         */
+        await updateHighscoreIfBetter(uid, currentSteps);
+
+        /**
+         * 3) Achievements:
+         * Unlocks per arrayUnion, am besten ebenfalls robust (idealerweise via Transaction/Union).
+         */
+        const ach = await unlockAchievementsIfNeeded(uid, currentSteps);
+
+        if (ach.unlocked.length > 0) {
+          // Bevorzugt Titel, sonst IDs.
+          const names =
+            (ach as any).unlockedTitles &&
+            Array.isArray((ach as any).unlockedTitles) &&
+            (ach as any).unlockedTitles.length > 0
+              ? (ach as any).unlockedTitles
+              : ach.unlocked;
+
+          const shown = names.slice(0, 3);
+          const rest = names.length - shown.length;
+
           showToast({
             type: "success",
-            title: "Tagesziel erreicht! 🎉",
-            message: `Du hast ${goalRef.current.toLocaleString("de-DE")} Schritte geschafft.`,
+            title: "Erfolg freigeschaltet",
+            message:
+              names.length === 1
+                ? String(shown[0])
+                : rest > 0
+                  ? `${shown.join(" · ")}  +${rest} weitere`
+                  : shown.join(" · "),
           });
         }
+
+        /**
+         * Nach erfolgreichem Sync:
+         * Drosselungsmarker setzen, damit nicht permanent geschrieben wird.
+         */
+        lastSyncAtMsRef.current = nowMs;
+        lastSyncedStepsRef.current = currentSteps;
+
+        /**
+         * UI-Daten nachladen (best effort).
+         * Achtung: Diese Reads werden auch nur online ausgeführt (über loadWeeklyData/loadStreak).
+         */
+        loadWeeklyData(goalRef.current).catch(() => {});
+        loadStreak().catch(() => {});
+      } catch {
+        // Fehler abfangen, damit die App nicht abstürzt.
+        // Optional könnte man hier einmalig einen Toast zeigen, aber nicht bei jedem Sync-Versuch.
       }
+    },
+    [isOnline, loadStreak, loadWeeklyData, maybeShowOfflineToast, showToast]
+  );
 
-      await updateHighscoreIfBetter(uid, currentSteps);
-
-      const ach = await unlockAchievementsIfNeeded(uid, currentSteps);
-
-      if (ach.unlocked.length > 0) {
-        // bevorzugt Titel, fallback auf IDs
-        const names =
-          (ach as any).unlockedTitles &&
-          Array.isArray((ach as any).unlockedTitles) &&
-          (ach as any).unlockedTitles.length > 0
-            ? (ach as any).unlockedTitles
-            : ach.unlocked;
-
-        const shown = names.slice(0, 3);
-        const rest = names.length - shown.length;
-
-        showToast({
-          type: "success",
-          title: "Erfolg freigeschaltet! 🏆",
-          message:
-            names.length === 1
-              ? shown[0]
-              : rest > 0
-                ? `${shown.join(" · ")}  +${rest} weitere`
-                : shown.join(" · "),
-        });
-      }
-
-      loadWeeklyData(goalRef.current);
-      loadStreak();
-    } catch (e) {
-      console.log("Backend Sync Fehler:", e);
-    }
-  }
-
-  function stopSensors() {
+  /**
+   * Stoppt Sensoren und Timer sauber.
+   */
+  const stopSensors = useCallback(() => {
     pedometerSubRef.current?.remove();
     pedometerSubRef.current = null;
+
     if (pollingTimerRef.current) {
       clearInterval(pollingTimerRef.current);
       pollingTimerRef.current = null;
     }
-  }
+  }, []);
 
-  async function startWatchStepCount() {
+  /**
+   * Startet watchStepCount (inkrementell via Delta).
+   * - Plausibilitätschecks verhindern Sprünge und negative Deltas.
+   */
+  const startWatchStepCount = useCallback(async () => {
     pedometerSubRef.current?.remove();
+
     pedometerSubRef.current = Pedometer.watchStepCount((result) => {
       lastAnyUpdateMsRef.current = Date.now();
 
@@ -329,33 +607,50 @@ export default function Home() {
       const delta = result.steps - lastSensorStepsRef.current;
       lastSensorStepsRef.current = result.steps;
 
+      // Negative Werte oder unrealistische Sprünge ignorieren.
       if (delta <= 0 || delta > 5000) return;
 
       const next = stepsRef.current + delta;
       setStepsAndPersist(next);
     });
-  }
+  }, [setStepsAndPersist]);
 
-  async function restartPedometerSubscription() {
+  /**
+   * Startet die Subscription neu (z. B. nach Hintergrund/Foreground Wechsel).
+   */
+  const restartPedometerSubscription = useCallback(async () => {
     lastAnyUpdateMsRef.current = Date.now();
     await startWatchStepCount();
-  }
+  }, [startWatchStepCount]);
 
-  async function ensurePedometerPermission() {
+  /**
+   * Stellt sicher, dass der Pedometer verfügbar ist und Permission vorhanden ist.
+   */
+  const ensurePedometerPermission = useCallback(async () => {
     const available = await Pedometer.isAvailableAsync();
     if (!available) {
-      Alert.alert("Schrittzähler nicht verfügbar", "Dein Gerät unterstützt den Schrittzähler eventuell nicht.");
+      Alert.alert(
+        "Schrittzähler nicht verfügbar",
+        "Dein Gerät unterstützt den Schrittzähler möglicherweise nicht."
+      );
       return false;
     }
+
     const perm = await Pedometer.requestPermissionsAsync();
     if (!perm.granted) {
       Alert.alert("Berechtigung fehlt", "Bitte erlaube den Zugriff auf körperliche Aktivität.");
       return false;
     }
-    return true;
-  }
 
-  function shouldAcceptSystemValue(systemSteps: number, nowMs: number) {
+    return true;
+  }, []);
+
+  /**
+   * Entscheidet, ob ein iOS-Systemwert akzeptiert werden soll.
+   * - Nur übernehmen, wenn größer als unser lokaler Wert.
+   * - Wenn der Systemwert lange nicht verändert wurde, wird er als veraltet betrachtet.
+   */
+  const shouldAcceptSystemValue = useCallback((systemSteps: number, nowMs: number) => {
     const current = stepsRef.current;
     if (systemSteps <= current) return false;
 
@@ -366,18 +661,28 @@ export default function Home() {
       lastSystemStepsRef.current = systemSteps;
       lastSystemChangedMsRef.current = nowMs;
     }
-    return true;
-  }
 
-  async function poll() {
+    return true;
+  }, []);
+
+  /**
+   * Poll Loop:
+   * - Tageswechsel prüfen
+   * - Bei zu langer Stille: Subscription neu starten
+   * - iOS: Systemwert gelegentlich nachziehen
+   */
+  const poll = useCallback(async () => {
     await checkMidnightResetIfNeeded();
 
     const nowMs = Date.now();
+
+    // Wenn zu lange kein Update kam, Subscription erneuern.
     if (nowMs - lastAnyUpdateMsRef.current > RESUBSCRIBE_AFTER_MS) {
       lastAnyUpdateMsRef.current = nowMs;
       await startWatchStepCount();
     }
 
+    // iOS: Systemwert nachziehen (History).
     if (Platform.OS === "ios") {
       try {
         const res = await Pedometer.getStepCountAsync(startOfDayRef.current, new Date());
@@ -385,45 +690,70 @@ export default function Home() {
           setStepsAndPersist(res.steps);
           lastAnyUpdateMsRef.current = nowMs;
         }
-      } catch {}
+      } catch {
+        // Ignorieren: keine Crashes
+      }
     }
-  }
+  }, [checkMidnightResetIfNeeded, setStepsAndPersist, shouldAcceptSystemValue, startWatchStepCount]);
 
-  async function start() {
+  /**
+   * Startet Sensoren + Polling Timer.
+   */
+  const start = useCallback(async () => {
     const ok = await ensurePedometerPermission();
     if (!ok) return;
 
     await startWatchStepCount();
 
     if (pollingTimerRef.current) clearInterval(pollingTimerRef.current);
+
     pollingTimerRef.current = setInterval(() => {
       poll().catch(() => {});
     }, POLL_INTERVAL_MS);
 
     poll().catch(() => {});
-  }
+  }, [ensurePedometerPermission, poll, startWatchStepCount]);
 
+  /**
+   * Fokus-Refresh:
+   * Beim Betreten des Tabs Goal/Weekly/Streak neu laden (nur online sinnvoll).
+   */
   useFocusEffect(
     useCallback(() => {
       (async () => {
+        if (!isOnline) return;
         const g = await loadGoal();
         await Promise.all([loadWeeklyData(g), loadStreak()]);
       })().catch(() => {});
-    }, [])
+    }, [isOnline, loadGoal, loadWeeklyData, loadStreak])
   );
 
+  /**
+   * Initialer Start:
+   * - lokale Steps laden
+   * - Goal/Weekly/Streak laden
+   * - Sensoren starten
+   */
   useEffect(() => {
     (async () => {
       await loadTodayFromStorage();
+
       const g = await loadGoal();
       await Promise.all([loadWeeklyData(g), loadStreak()]);
+
       await start();
-    })();
+    })().catch(() => {});
 
     return () => stopSensors();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadGoal, loadStreak, loadTodayFromStorage, loadWeeklyData, start, stopSensors]);
 
+  /**
+   * AppState Handling:
+   * Wenn App in den Vordergrund kommt:
+   * - Pedometer Subscription neu starten
+   * - Goal/Weekly/Streak neu laden (online)
+   * - Android: Health Connect Wert nachziehen (kann auch offline funktionieren, je nach API/Permissions)
+   */
   useEffect(() => {
     let prevState: AppStateStatus = AppState.currentState;
 
@@ -434,10 +764,14 @@ export default function Home() {
       if (wasBackground && isActive) {
         restartPedometerSubscription().catch(() => {});
 
-        loadGoal().then((g) => {
-          loadWeeklyData(g);
-          loadStreak();
-        });
+        if (isOnline) {
+          loadGoal()
+            .then((g) => {
+              loadWeeklyData(g).catch(() => {});
+              loadStreak().catch(() => {});
+            })
+            .catch(() => {});
+        }
 
         if (Platform.OS === "android") {
           readTodayStepsFromHealthConnect()
@@ -454,8 +788,7 @@ export default function Home() {
     });
 
     return () => sub.remove();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isOnline, loadGoal, loadStreak, loadWeeklyData, restartPedometerSubscription, setStepsAndPersist]);
 
   return (
     <ScrollView
@@ -465,6 +798,14 @@ export default function Home() {
     >
       <View style={styles.headerSpacer} />
       <Text style={styles.appTitle}>StepQuest</Text>
+
+      {/* Optionaler Offline-Hinweis im UI (nicht zwingend, aber benutzerfreundlich) */}
+      {!isOnline && (
+        <View style={styles.offlineBanner}>
+          <Ionicons name="cloud-offline-outline" size={16} color="#0f172a" />
+          <Text style={styles.offlineBannerText}>Offline: Daten werden lokal gespeichert</Text>
+        </View>
+      )}
 
       {showBatteryHint && (
         <View style={styles.hintCard}>
@@ -573,6 +914,21 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
   headerSpacer: { height: 60 },
   appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b", marginLeft: 22, marginBottom: 10 },
+
+  offlineBanner: {
+    marginHorizontal: 20,
+    marginBottom: 10,
+    backgroundColor: "#fff",
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  offlineBannerText: { color: "#0f172a", fontWeight: "700", fontSize: 12 },
 
   hintCard: {
     marginHorizontal: 20,

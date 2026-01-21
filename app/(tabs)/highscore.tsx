@@ -1,32 +1,130 @@
-import { collection, doc, getCountFromServer, getDoc } from "firebase/firestore";
+import NetInfo from "@react-native-community/netinfo";
 import { useFocusEffect } from "expo-router";
-import React, { useCallback, useState } from "react";
-import { ActivityIndicator, FlatList, StyleSheet, Text, View } from "react-native";
+import { collection, doc, getCountFromServer, getDoc } from "firebase/firestore";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from "react-native";
+
+import { showToast } from "../../src/components/ToastProvider";
 import { getLeaderboard } from "../../src/services/db";
 import { auth, db } from "../../src/services/firebase";
 
+/**
+ * Datentyp für eine Ranglisten-Zeile.
+ * username ist optional, da es nachträglich aus users/{uid} nachgeladen wird.
+ */
 type Row = {
   uid: string;
   bestDailySteps?: number;
-  username?: string; // ✅ neu
+  username?: string;
 };
 
+/**
+ * Highscore Screen
+ *
+ * Offline-Anforderung:
+ * - Keine Abstürze bei fehlender Internetverbindung.
+ * - Benutzerfreundliche Meldungen via Toast, keine technischen Details.
+ * - Im Offline-Modus muss die Rangliste nicht funktionieren, soll aber einen sauberen Zustand anzeigen.
+ */
 export default function Highscore() {
+  /**
+   * Ranglisten-Daten (Top 50).
+   */
   const [rows, setRows] = useState<Row[]>([]);
+
+  /**
+   * Loading-State für initiales/erneutes Laden.
+   */
   const [loading, setLoading] = useState(true);
 
-  // Für die Statistik
+  /**
+   * Fehlerzustand für benutzerfreundliche Anzeige im UI (zusätzlich zum Toast).
+   */
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  /**
+   * Statistik: Gesamtanzahl User (count auf scores collection).
+   */
   const [totalUsers, setTotalUsers] = useState(0);
+
+  /**
+   * Mein Rang (nur, wenn ich in den geladenen Top-Daten enthalten bin).
+   * Hinweis: Für eine exakte Rangberechnung außerhalb der Top 50 bräuchte man eine andere Backend-Strategie.
+   */
   const [myRank, setMyRank] = useState<number | null>(null);
 
-  // Eigene Daten extra speichern für die Leiste unten
+  /**
+   * Eigene Daten für die Sticky-Leiste unten.
+   */
   const [myData, setMyData] = useState<Row | null>(null);
 
-  async function enrichWithUsernames(baseRows: Row[]): Promise<Row[]> {
-    // UIDs unique
-    const uids = Array.from(new Set(baseRows.map((r) => r.uid)));
+  /**
+   * Online-State (best effort):
+   * Dient dazu, Requests im Offline-Fall früh und sauber abzubrechen.
+   */
+  const [isOnline, setIsOnline] = useState(true);
 
-    // Für kleine Apps ok: pro User 1 getDoc. (Top 50 + evtl. ich)
+  /**
+   * Mounted-Guard:
+   * Verhindert setState nach Unmount.
+   */
+  const isMountedRef = useRef(true);
+
+  /**
+   * Load-Token:
+   * Verhindert Race Conditions, wenn mehrere Loads schnell hintereinander starten.
+   * Beispiel: Tab-Fokuswechsel oder schnelle Navigation.
+   */
+  const loadSeqRef = useRef(0);
+
+  /**
+   * Toast-Drosselung für Offline-Meldungen:
+   * Verhindert Toast-Spam beim wiederholten Betreten des Tabs im Offline-Fall.
+   */
+  const lastOfflineToastAtRef = useRef(0);
+  const OFFLINE_TOAST_COOLDOWN_MS = 10_000;
+
+  /**
+   * Netzwerkstatus beobachten:
+   * - initialer Fetch
+   * - Listener für Statuswechsel
+   */
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    NetInfo.fetch()
+      .then((state) => {
+        const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+        if (isMountedRef.current) setIsOnline(online);
+      })
+      .catch(() => {
+        // Falls NetInfo fehlschlägt, bleiben wir konservativ bei "online".
+        if (isMountedRef.current) setIsOnline(true);
+      });
+
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
+      if (isMountedRef.current) setIsOnline(online);
+    });
+
+    return () => {
+      isMountedRef.current = false;
+      unsubscribe();
+    };
+  }, []);
+
+  /**
+   * Hilfsfunktion: Erweitert Ranglisten-Entries um username aus users/{uid}.
+   *
+   * Performance-Hinweis:
+   * Für kleine Apps ist ein getDoc pro User (Top 50) ok.
+   * Bei größeren Apps wäre es besser, username im Score-Dokument zu denormalisieren
+   * oder serverseitig (Cloud Function) aufzubereiten.
+   */
+  const enrichWithUsernames = useCallback(async (baseRows: Row[]): Promise<Row[]> => {
+    const uids = Array.from(new Set(baseRows.map((r) => r.uid)));
+    if (uids.length === 0) return baseRows;
+
     const pairs = await Promise.all(
       uids.map(async (uid) => {
         try {
@@ -47,93 +145,222 @@ export default function Highscore() {
       ...r,
       username: byUid[r.uid] ?? undefined,
     }));
-  }
+  }, []);
 
-  async function load() {
-    try {
+  /**
+   * Lädt die Highscore-Daten.
+   *
+   * Verhalten:
+   * - Offline: Abbruch mit freundlichem Toast + UI-Fehlzustand
+   * - Online: Topliste laden, optional Count und eigene Daten
+   * - Fehler: kein Crash, Toast + errorText
+   *
+   * Wichtige Robustheits-Regel:
+   * - Einzelne Teilfehler (z. B. count) sollen nicht die komplette Liste verhindern.
+   *   Deshalb werden Count und "myData" separat abgesichert.
+   */
+  const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+
+    const safeSetState = (fn: () => void) => {
+      if (!isMountedRef.current) return;
+      if (loadSeqRef.current !== seq) return;
+      fn();
+    };
+
+    // Im Offline-Fall früh abbrechen (keine Requests starten).
+    if (!isOnline) {
+      safeSetState(() => {
+        setLoading(false);
+        setRows([]);
+        setTotalUsers(0);
+        setMyRank(null);
+        setMyData(null);
+        setErrorText("Keine Internetverbindung. Bitte verbinde dich mit dem Internet und versuche es erneut.");
+      });
+
+      const now = Date.now();
+      if (now - lastOfflineToastAtRef.current >= OFFLINE_TOAST_COOLDOWN_MS) {
+        lastOfflineToastAtRef.current = now;
+        showToast({
+          type: "info",
+          title: "Keine Internetverbindung",
+          message: "Die Rangliste kann aktuell nicht geladen werden. Bitte versuche es später erneut.",
+        });
+      }
+
+      return;
+    }
+
+    safeSetState(() => {
       setLoading(true);
+      setErrorText(null);
+    });
 
+    try {
       const myUidNow = auth.currentUser?.uid ?? null;
 
-      // 1. Leaderboard laden (Top 50 für die Liste)
+      /**
+       * 1) Leaderboard laden (Top 50).
+       * Wenn das fehlschlägt, ist der Screen nicht sinnvoll nutzbar -> Fehlerzustand.
+       */
       const topDataRaw = await getLeaderboard(50);
       const topData = await enrichWithUsernames(topDataRaw);
-      setRows(topData);
 
-      // 2. Gesamtanzahl User zählen (für die Anzeige "von 980")
-      const coll = collection(db, "scores");
-      const snapshot = await getCountFromServer(coll);
-      setTotalUsers(snapshot.data().count);
+      safeSetState(() => {
+        setRows(topData);
+      });
 
-      // 3. Meinen Rang in der Top-Liste suchen
+      /**
+       * 2) Gesamtanzahl User zählen (optional).
+       * Wenn das fehlschlägt, zeigen wir einfach 0 an und lassen die Liste stehen.
+       */
+      try {
+        const coll = collection(db, "scores");
+        const snapshot = await getCountFromServer(coll);
+        safeSetState(() => {
+          setTotalUsers(snapshot.data().count);
+        });
+      } catch {
+        safeSetState(() => {
+          setTotalUsers(0);
+        });
+      }
+
+      /**
+       * 3) Rang und "myData" bestimmen.
+       * - Wenn ich in den Top 50 bin, nehmen wir die Daten aus der Liste.
+       * - Wenn nicht, laden wir meinen Score separat (optional).
+       */
       const myIndex = topData.findIndex((r) => r.uid === myUidNow);
       if (myIndex !== -1) {
-        setMyRank(myIndex + 1);
-        setMyData(topData[myIndex]); // Daten direkt aus der Liste nehmen
-      } else {
+        safeSetState(() => {
+          setMyRank(myIndex + 1);
+          setMyData(topData[myIndex]);
+        });
+        return;
+      }
+
+      safeSetState(() => {
         setMyRank(null);
+      });
 
-        // Wenn ich NICHT in der Top Liste bin, muss ich meine Daten einzeln laden
-        if (myUidNow) {
-          const myDocRef = doc(db, "scores", myUidNow);
-          const mySnap = await getDoc(myDocRef);
+      if (!myUidNow) {
+        safeSetState(() => {
+          setMyData(null);
+        });
+        return;
+      }
 
-          if (mySnap.exists()) {
-            const baseMy: Row = { uid: myUidNow, ...(mySnap.data() as any) };
+      /**
+       * Eigene Score-Daten separat laden.
+       * Wenn das fehlschlägt, lassen wir "myData" weg, die Liste bleibt aber sichtbar.
+       */
+      try {
+        const myDocRef = doc(db, "scores", myUidNow);
+        const mySnap = await getDoc(myDocRef);
 
-            // Username extra holen
-            const uref = doc(db, "users", myUidNow);
-            const usnap = await getDoc(uref);
-            const uname = (usnap.data() as any)?.username;
+        if (!mySnap.exists()) {
+          safeSetState(() => {
+            setMyData(null);
+          });
+          return;
+        }
 
+        const baseMy: Row = { uid: myUidNow, ...(mySnap.data() as any) };
+
+        // Username separat holen (best effort).
+        try {
+          const uref = doc(db, "users", myUidNow);
+          const usnap = await getDoc(uref);
+          const uname = (usnap.data() as any)?.username;
+
+          safeSetState(() => {
             setMyData({
               ...baseMy,
               username: typeof uname === "string" ? uname : undefined,
             });
-          } else {
-            setMyData(null);
-          }
-        } else {
-          setMyData(null);
+          });
+        } catch {
+          safeSetState(() => {
+            setMyData(baseMy);
+          });
         }
+      } catch {
+        safeSetState(() => {
+          setMyData(null);
+        });
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  }
+    } catch {
+      safeSetState(() => {
+        setRows([]);
+        setTotalUsers(0);
+        setMyRank(null);
+        setMyData(null);
+        setErrorText("Die Rangliste konnte gerade nicht geladen werden. Bitte versuche es später erneut.");
+      });
 
-  // ✅ Statt useEffect: Lädt jedes Mal neu, wenn du den Highscore-Tab betrittst
+      showToast({
+        type: "error",
+        title: "Laden fehlgeschlagen",
+        message: "Die Rangliste konnte nicht geladen werden. Bitte versuche es später erneut.",
+      });
+    } finally {
+      safeSetState(() => {
+        setLoading(false);
+      });
+    }
+  }, [enrichWithUsernames, isOnline]);
+
+  /**
+   * Fokus-Refresh:
+   * Lädt jedes Mal neu, wenn der Tab betreten wird.
+   */
   useFocusEffect(
     useCallback(() => {
-      load();
-    }, [])
+      load().catch(() => {});
+    }, [load])
   );
 
+  /**
+   * UID des aktuellen Users (für Hervorhebung).
+   */
   const myUid = auth.currentUser?.uid ?? null;
 
-  // --- HELPER ---
+  /**
+   * Formatierung des angezeigten Namens:
+   * - Eigenes Profil: "Du"
+   * - Username vorhanden: username
+   * - Fallback: gekürzte UID
+   */
   const formatName = (row: Row, isMe: boolean) => {
     if (isMe) return "Du";
     if (row.username && row.username.trim()) return row.username.trim();
     return "User " + row.uid.substring(0, 4);
   };
 
+  /**
+   * Initialen für Avatar:
+   * - Bei Username: Initialen aus den ersten zwei Wörtern
+   * - Sonst: erste zwei Zeichen der UID
+   */
   const getInitials = (row: Row) => {
     const source = row.username && row.username.trim() ? row.username.trim() : row.uid;
     const cleaned = source.replace(/\s+/g, " ").trim();
     const parts = cleaned.split(" ");
 
-    // 2 Buchstaben Initialen
     if (parts.length >= 2) {
       const a = parts[0]?.[0] ?? "";
       const b = parts[1]?.[0] ?? "";
       return (a + b).toUpperCase();
     }
+
     return cleaned.substring(0, 2).toUpperCase();
   };
 
+  /**
+   * Loading UI
+   */
   if (loading) {
     return (
       <View style={styles.center}>
@@ -143,13 +370,43 @@ export default function Highscore() {
     );
   }
 
-  // Daten aufteilen
+  /**
+   * Fehler-/Offline-UI:
+   * Einfache Anzeige mit Retry-Button.
+   */
+  if (errorText) {
+    return (
+      <View style={styles.center}>
+        <Text style={styles.errorTitle}>Rangliste nicht verfügbar</Text>
+        <Text style={styles.errorText}>{errorText}</Text>
+
+        <Pressable
+          style={[styles.retryButton, (!isOnline || loading) && styles.retryButtonDisabled]}
+          onPress={() => load().catch(() => {})}
+          disabled={!isOnline || loading}
+          accessibilityRole="button"
+          accessibilityLabel="Erneut versuchen"
+        >
+          <Text style={styles.retryButtonText}>{isOnline ? "Erneut versuchen" : "Offline"}</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  /**
+   * Daten aufteilen:
+   * - Podium: Plätze 1–3
+   * - Liste: ab Platz 4
+   */
   const first = rows[0] || null;
   const second = rows[1] || null;
   const third = rows[2] || null;
-  const listData = rows.slice(3); // Liste beginnt ab Platz 4
+  const listData = rows.slice(3);
 
-  // --- PODIUM COMPONENT ---
+  /**
+   * Podium Item:
+   * Inline-Komponente zur Darstellung der Top 3.
+   */
   const PodiumItem = ({
     item,
     rank,
@@ -162,6 +419,7 @@ export default function Highscore() {
     height: number;
   }) => {
     if (!item) return <View style={{ width: 90 }} />;
+
     const isMe = myUid && item.uid === myUid;
 
     return (
@@ -173,7 +431,7 @@ export default function Highscore() {
           {formatName(item, !!isMe)}
         </Text>
         <Text style={styles.podiumSteps}>{item.bestDailySteps ?? 0}</Text>
-        <View style={[styles.podiumBar, { backgroundColor: color, height: height }]}>
+        <View style={[styles.podiumBar, { backgroundColor: color, height }]}>
           <Text style={styles.podiumRank}>#{rank}</Text>
         </View>
       </View>
@@ -182,12 +440,12 @@ export default function Highscore() {
 
   return (
     <View style={styles.container}>
-      {/* 1. HEADER (Fixiert oben) */}
+      {/* Header */}
       <View style={styles.header}>
         <Text style={styles.headerTitle}>StepQuest</Text>
       </View>
 
-      {/* 2. SCROLLBARE LISTE */}
+      {/* Liste */}
       <FlatList
         data={listData}
         keyExtractor={(item) => item.uid}
@@ -200,14 +458,14 @@ export default function Highscore() {
               <Text style={styles.subHeaderSubtitle}>Diese Woche</Text>
             </View>
 
-            {/* PODIUM */}
+            {/* Podium */}
             <View style={styles.podiumContainer}>
               <PodiumItem item={second} rank={2} color="#A0A0A0" height={100} />
               <PodiumItem item={first} rank={1} color="#FFD700" height={130} />
               <PodiumItem item={third} rank={3} color="#CD7F32" height={80} />
             </View>
 
-            {/* INFO ZEILE */}
+            {/* Info Zeile */}
             <View style={styles.listHeaderRow}>
               <Text style={styles.listTitle}>Top 50</Text>
               <View style={styles.myRankContainer}>
@@ -245,7 +503,7 @@ export default function Highscore() {
         }}
       />
 
-      {/* 3. STICKY FOOTER */}
+      {/* Sticky Footer */}
       {myData && (
         <View style={styles.stickyFooter}>
           <View style={styles.footerContent}>
@@ -268,11 +526,25 @@ export default function Highscore() {
   );
 }
 
-// --- STYLES ---
+/**
+ * Styles
+ */
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#F9F9F9" },
-  center: { flex: 1, justifyContent: "center", alignItems: "center" },
+  center: { flex: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 24 },
   loadingText: { marginTop: 10, color: "#666" },
+
+  errorTitle: { fontSize: 18, fontWeight: "800", color: "#111", marginBottom: 8, textAlign: "center" },
+  errorText: { fontSize: 14, color: "#444", textAlign: "center", marginBottom: 16 },
+
+  retryButton: {
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    backgroundColor: "#111",
+  },
+  retryButtonDisabled: { opacity: 0.6 },
+  retryButtonText: { color: "#fff", fontSize: 14, fontWeight: "700" },
 
   header: {
     height: 90,
