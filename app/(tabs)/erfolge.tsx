@@ -84,60 +84,22 @@ function getRewardName(id: string): string | null {
 
 /**
  * Erfolge Screen
- *
- * Offline-Anforderung:
- * - Bei fehlender Internetverbindung darf die App nicht abstürzen.
- * - Statt technischer Fehlermeldungen wird eine benutzerfreundliche Meldung per Toast angezeigt.
- * - Der Screen muss offline nicht funktionieren, soll aber stabil bleiben.
  */
 export default function Erfolge() {
   const { showToast } = useToast();
 
-  /**
-   * Online-State:
-   * Best effort Netzwerkstatus, um Firestore-Zugriffe bei Offline zu vermeiden.
-   */
   const [isOnline, setIsOnline] = useState(true);
-
-  /**
-   * UI-States:
-   * - loading: initiales Laden
-   * - refreshing: Pull-to-refresh
-   */
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  /**
-   * Daten:
-   * - myBest: persönlicher Bestwert
-   * - unlocked: Set der freigeschalteten Achievement-IDs
-   * - achievements: Definitionen aus Firestore
-   */
   const [myBest, setMyBest] = useState(0);
   const [unlocked, setUnlocked] = useState<Set<string>>(new Set());
   const [achievements, setAchievements] = useState<Achievement[]>([]);
-
-  /**
-   * errorMsg:
-   * Benutzerfreundlicher UI-Text (zusätzlich zum Toast), falls Laden nicht möglich ist.
-   */
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  /**
-   * Mounted-Guard:
-   * Verhindert setState nach Unmount.
-   */
   const isMountedRef = useRef(true);
-
-  /**
-   * Load-Token:
-   * Verhindert Race Conditions, wenn mehrere Loads hintereinander laufen.
-   */
   const loadSeqRef = useRef(0);
 
-  /**
-   * Netzwerkstatus initialisieren und abonnieren.
-   */
   useEffect(() => {
     isMountedRef.current = true;
 
@@ -161,10 +123,6 @@ export default function Erfolge() {
     };
   }, []);
 
-  /**
-   * Übersetzt typische Netzwerk-/Firestore-Fehler in benutzerfreundliche Texte.
-   * Wir zeigen absichtlich keine technischen Details.
-   */
   const showLoadErrorToast = useCallback(
     (kind: "offline" | "load" | "refresh") => {
       if (kind === "offline") {
@@ -175,7 +133,6 @@ export default function Erfolge() {
         });
         return;
       }
-
       if (kind === "refresh") {
         showToast({
           type: "error",
@@ -184,7 +141,6 @@ export default function Erfolge() {
         });
         return;
       }
-
       showToast({
         type: "error",
         title: "Laden fehlgeschlagen",
@@ -194,27 +150,16 @@ export default function Erfolge() {
     [showToast]
   );
 
-  /**
-   * Lädt alle notwendigen Daten:
-   * 1) Achievement-Definitionen (Firestore Collection "achievements")
-   * 2) User unlockedAchievementIds (users/{uid})
-   * 3) Persönlicher Bestwert (scores/{uid} o. ä., je nach Service-Implementierung)
-   *
-   * Wichtig:
-   * - Bei Offline wird kein Firestore-Zugriff ausgeführt.
-   * - Race Conditions werden über loadSeqRef vermieden.
-   */
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-
     const uid = auth.currentUser?.uid;
+
     if (!uid) {
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
       setErrorMsg("Du bist nicht eingeloggt.");
       return;
     }
 
-    // Offline: kein Request, kein Crash, freundlicher Hinweis.
     if (!isOnline) {
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
       setErrorMsg("Keine Internetverbindung. Bitte verbinde dich mit dem Internet und versuche es erneut.");
@@ -222,10 +167,8 @@ export default function Erfolge() {
       return;
     }
 
-    // errorMsg vor dem Laden zurücksetzen (damit man nach einem Fehler wieder sauber starten kann).
     if (isMountedRef.current && loadSeqRef.current === seq) setErrorMsg(null);
 
-    // 1) Achievement-Definitionen laden
     const q = query(collection(db, "achievements"), orderBy("stepsRequired", "asc"));
     const snap = await getDocs(q);
 
@@ -237,7 +180,6 @@ export default function Erfolge() {
     if (!isMountedRef.current || loadSeqRef.current !== seq) return;
     setAchievements(defs);
 
-    // 2) User unlockedAchievementIds laden
     const user = await getUser(uid);
     const unlockedIds = Array.isArray((user as any)?.unlockedAchievementIds)
       ? ((user as any).unlockedAchievementIds as string[])
@@ -246,19 +188,11 @@ export default function Erfolge() {
     if (!isMountedRef.current || loadSeqRef.current !== seq) return;
     setUnlocked(new Set<string>(unlockedIds));
 
-    // 3) Fortschritt: Bestwert (Tag)
     const best = await getMyBest(uid);
-
     if (!isMountedRef.current || loadSeqRef.current !== seq) return;
     setMyBest(best);
   }, [isOnline, showLoadErrorToast]);
 
-  /**
-   * Initial Load:
-   * - Setzt loading
-   * - Ruft loadAll auf
-   * - Fehler werden abgefangen und benutzerfreundlich gemeldet
-   */
   const initialLoad = useCallback(async () => {
     setLoading(true);
     try {
@@ -272,12 +206,6 @@ export default function Erfolge() {
     }
   }, [loadAll, showLoadErrorToast]);
 
-  /**
-   * Pull-to-refresh:
-   * - Setzt refreshing
-   * - Ruft loadAll auf
-   * - Fehler werden abgefangen und benutzerfreundlich gemeldet
-   */
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -291,20 +219,12 @@ export default function Erfolge() {
     }
   }, [loadAll, showLoadErrorToast]);
 
-  /**
-   * Fokus-Refresh:
-   * Lädt jedes Mal neu, wenn der Tab betreten wird.
-   * Promise wird abgefangen, um unhandled rejections zu vermeiden.
-   */
   useFocusEffect(
     useCallback(() => {
       initialLoad().catch(() => {});
     }, [initialLoad])
   );
 
-  /**
-   * Berechnet die UI-Zeilen aus Definitionen, Unlocks und Bestwert.
-   */
   const rows: AchievementRow[] = useMemo(() => {
     const best = myBest;
 
@@ -317,7 +237,6 @@ export default function Erfolge() {
       return { ...a, isUnlocked, pct, remaining };
     });
 
-    // Sortierung: Erst freigeschaltet, dann Fortschritt, dann stepsRequired.
     mapped.sort((x, y) => {
       if (x.isUnlocked !== y.isUnlocked) return x.isUnlocked ? -1 : 1;
       if (!x.isUnlocked && !y.isUnlocked && y.pct !== x.pct) return y.pct - x.pct;
@@ -342,9 +261,6 @@ export default function Erfolge() {
   const totalCount = rows.length;
   const unlockedRatio = totalCount > 0 ? unlockedCount / totalCount : 0;
 
-  /**
-   * Loading UI
-   */
   if (loading) {
     return (
       <View style={styles.center}>
@@ -397,14 +313,10 @@ export default function Erfolge() {
           const iconName = getIconNameForAchievement(item.id);
           const rewardName = getRewardName(item.id);
 
-          // Item-IDs sauber für den Toast zusammenstellen.
           const ids = (item.unlockItemIds ?? []).filter((x) => typeof x === "string" && x.trim().length > 0);
           const shown = ids.slice(0, 3);
           const rest = ids.length - shown.length;
-
-          const itemsText =
-            ids.length === 0 ? "Keine Items" : rest > 0 ? `${shown.join(" · ")}  +${rest}` : shown.join(" · ");
-
+          const itemsText = ids.length === 0 ? "Keine Items" : rest > 0 ? `${shown.join(" · ")}  +${rest}` : shown.join(" · ");
           const statusText = item.isUnlocked ? "Freigeschaltet" : `Noch ${formatInt(item.remaining)} Schritte`;
           const toastTitle = item.title?.trim() ? item.title.trim() : "Achievement";
 
@@ -425,20 +337,25 @@ export default function Erfolge() {
                 </View>
 
                 <View style={styles.itemTextCol}>
-                  <Text style={styles.itemTitle} numberOfLines={1}>
-                    {item.title}
-                  </Text>
+                  {/* --- NEU: Titel und Badge in EINER Zeile --- */}
+                  <View style={styles.titleRow}>
+                    <Text style={styles.itemTitle} numberOfLines={1}>
+                      {item.title}
+                    </Text>
+
+                    {rewardName && (
+                      <View style={styles.rewardBadge}>
+                        <Ionicons name="gift-outline" size={10} color="#3b82f6" style={{ marginRight: 4 }} />
+                        <Text style={styles.rewardText} numberOfLines={1}>
+                          {rewardName}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
 
                   <Text style={styles.itemSub} numberOfLines={1}>
                     Erreiche {formatInt(needed)} Schritte an einem Tag
                   </Text>
-
-                  {rewardName && (
-                    <View style={styles.rewardBadge}>
-                      <Ionicons name="gift-outline" size={10} color="#3b82f6" style={{ marginRight: 4 }} />
-                      <Text style={styles.rewardText}>{rewardName}</Text>
-                    </View>
-                  )}
 
                   {!item.isUnlocked ? (
                     <View style={styles.itemProgressRow}>
@@ -484,7 +401,7 @@ const styles = StyleSheet.create({
   listContent: {
     paddingBottom: 24,
     paddingHorizontal: 0,
-    paddingTop: 0,
+     paddingTop: 0,
   },
 
   headerSpacer: { height: 60 },
@@ -560,24 +477,41 @@ const styles = StyleSheet.create({
   },
 
   itemTextCol: { flex: 1, justifyContent: "center" },
-  itemTitle: { fontSize: 14, fontWeight: "900", color: "#0f172a" },
-  itemSub: { marginTop: 2, fontSize: 12, color: "#64748b", fontWeight: "700" },
+
+  // --- Styles für Title Row ---
+  titleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap", // Damit es umbricht, falls beides zu lang ist
+    marginBottom: 2,
+  },
+  
+  itemTitle: { 
+    fontSize: 14, 
+    fontWeight: "900", 
+    color: "#0f172a",
+    marginRight: 8, // Abstand zum Badge rechts daneben
+  },
 
   rewardBadge: {
-    marginTop: 6,
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: "#eff6ff",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
     borderRadius: 6,
-    alignSelf: "flex-start",
+    borderWidth: 1,
+    borderColor: "#dbeafe",
   },
   rewardText: {
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: "700",
     color: "#3b82f6",
+    maxWidth: 140, // Maximale Breite, damit der Titel nicht komplett verdrängt wird
   },
+  // -------------------------
+
+  itemSub: { fontSize: 12, color: "#64748b", fontWeight: "700" },
 
   itemProgressRow: { marginTop: 8, flexDirection: "row", alignItems: "center", gap: 10 },
   itemProgressTrack: {
