@@ -13,17 +13,12 @@ import "react-native-reanimated";
  */
 import "../src/tasks/stepsBackgroundTask";
 
-import { registerStepsBackgroundTask } from "../src/tasks/stepsBackgroundTask";
+import { ToastProvider, showToast } from "../src/components/ToastProvider";
 import { subscribeToAuth } from "../src/services/auth";
 import { ensureUserAndScore } from "../src/services/db";
 import { initAudioModeOnce } from "../src/services/feedback";
-
-/**
- * Toast Provider:
- * Wird global um die App gelegt, sodass Screens und Services Toasts anzeigen können.
- * Die Funktion showToast ist als globaler Export gedacht (siehe ToastProvider.tsx Fix).
- */
-import { ToastProvider, showToast } from "../src/components/ToastProvider";
+import { initNotifications } from "../src/services/notifications";
+import { registerStepsBackgroundTask } from "../src/tasks/stepsBackgroundTask";
 
 /**
  * Expo Router Einstellung:
@@ -88,6 +83,17 @@ export default function RootLayout() {
    */
   useEffect(() => {
     registerStepsBackgroundTask().catch(() => {});
+  }, []);
+
+  /**
+   * ✅ Notifications global initialisieren:
+   * - Notification Handler (Foreground Anzeige)
+   * - Android Channel (falls du es darin machst)
+   *
+   * Läuft nur einmal beim App-Start.
+   */
+  useEffect(() => {
+    initNotifications().catch(() => {});
   }, []);
 
   /**
