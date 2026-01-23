@@ -5,13 +5,16 @@ import { router } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
-  Keyboard,
+  Keyboard, // NEU
+  Linking,
+  Modal, // NEU für E-Mail/Tel Links
   Pressable,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
   TextInput,
+  TouchableOpacity, // NEU
   View,
 } from "react-native";
 
@@ -28,209 +31,104 @@ function clamp(n: number, min: number, max: number) {
 }
 
 export default function Profil() {
-  /**
-   * Aktueller User (Auth).
-   */
   const uid = auth.currentUser?.uid ?? null;
   const userEmail = auth.currentUser?.email ?? "User";
 
-  /**
-   * Limits für das tägliche Schrittziel.
-   */
   const MIN_GOAL = 100;
   const MAX_GOAL = 50000;
 
-  /**
-   * UI-States.
-   */
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-
-  /**
-   * Username aus Firestore (users/{uid}.username).
-   * Fallback: "User"
-   */
   const [username, setUsername] = useState<string>("User");
-
-  /**
-   * Streak aus Firestore (nur Anzeige).
-   */
   const [streak, setStreak] = useState(0);
-
-  /**
-   * Ziel-Wert (zuständig für Anzeige) + Textinput-Value (für Editierung).
-   */
   const [goal, setGoal] = useState<number>(10000);
   const [goalInput, setGoalInput] = useState<string>("10000");
   const [isEditingGoal, setIsEditingGoal] = useState(false);
+  
+  // NEU: State für das Impressum Modal
+  const [showImpressum, setShowImpressum] = useState(false);
 
-  /**
-   * Online-State:
-   * Best effort Netzwerkerkennung, um Firestore-Zugriffe bei Offline zu vermeiden.
-   */
   const [isOnline, setIsOnline] = useState(true);
-
-  /**
-   * Mounted-Guard:
-   * Verhindert setState nach Unmount.
-   */
   const isMountedRef = useRef(true);
-
-  /**
-   * Sequenznummer für load(), um Race Conditions bei schnellen Renders/Navigation zu vermeiden.
-   */
   const loadSeqRef = useRef(0);
 
-  /**
-   * Formatierte Anzeige des Ziels.
-   */
   const goalPretty = useMemo(() => goal.toLocaleString("de-DE"), [goal]);
 
-  /**
-   * Netzwerkstatus initialisieren und abonnieren.
-   */
   useEffect(() => {
     isMountedRef.current = true;
-
-    NetInfo.fetch()
-      .then((state) => {
+    NetInfo.fetch().then((state) => {
         const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
         if (isMountedRef.current) setIsOnline(online);
-      })
-      .catch(() => {
-        // Falls NetInfo fehlschlägt, bleiben wir konservativ bei "online".
-        if (isMountedRef.current) setIsOnline(true);
-      });
-
+      }).catch(() => { if (isMountedRef.current) setIsOnline(true); });
     const unsub = NetInfo.addEventListener((state) => {
       const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
       if (isMountedRef.current) setIsOnline(online);
     });
-
-    return () => {
-      isMountedRef.current = false;
-      unsub();
-    };
+    return () => { isMountedRef.current = false; unsub(); };
   }, []);
 
-  /**
-   * Lädt Profil-Daten (Username + Daily Goal + Streak) aus Firestore.
-   * Bei Offline wird kein Firestore-Zugriff ausgeführt und es wird nur informiert.
-   */
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-
     if (!uid) {
       if (isMountedRef.current && loadSeqRef.current === seq) setLoading(false);
       return;
     }
-
-    // Offline: nicht crashen, nicht laden, freundlich informieren.
     if (!isOnline) {
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
-
       setLoading(false);
-      showToast({
-        type: "info",
-        title: "Keine Internetverbindung",
-        message: "Profil-Daten können ohne Internet nicht aktualisiert werden.",
-      });
+      showToast({ type: "info", title: "Keine Internetverbindung", message: "Profil-Daten können ohne Internet nicht aktualisiert werden." });
       return;
     }
-
     try {
       if (isMountedRef.current && loadSeqRef.current === seq) setLoading(true);
-
       const [g, s, u] = await Promise.all([getDailyGoal(uid), getCurrentStreak(uid), getUser(uid)]);
-
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
-
       const clamped = clamp(Math.round(g), MIN_GOAL, MAX_GOAL);
       setGoal(clamped);
       setGoalInput(String(clamped));
       setStreak(s);
-
       const uname = (u as any)?.username;
       setUsername(typeof uname === "string" && uname.trim().length > 0 ? uname.trim() : "User");
     } catch {
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
-
-      showToast({
-        type: "error",
-        title: "Laden fehlgeschlagen",
-        message: "Profil-Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-      });
+      showToast({ type: "error", title: "Laden fehlgeschlagen", message: "Profil-Daten konnten nicht geladen werden." });
     } finally {
       if (isMountedRef.current && loadSeqRef.current === seq) setLoading(false);
     }
   }, [uid, isOnline, MIN_GOAL, MAX_GOAL]);
 
-  /**
-   * Speichert das tägliche Ziel in Firestore.
-   * Bei Offline wird der Save blockiert und eine freundliche Meldung angezeigt.
-   */
   const onSave = useCallback(async () => {
     if (!uid) return;
-
-    // Offline: Speichern verhindern (kein Crash, freundlicher Toast).
     if (!isOnline) {
-      showToast({
-        type: "info",
-        title: "Keine Internetverbindung",
-        message: "Das Ziel kann ohne Internet nicht gespeichert werden.",
-      });
+      showToast({ type: "info", title: "Keine Internetverbindung", message: "Das Ziel kann ohne Internet nicht gespeichert werden." });
       setGoalInput(String(goal));
       setIsEditingGoal(false);
       Keyboard.dismiss();
       return;
     }
-
     const n = Number(goalInput);
-
-    // Eingabe validieren, ohne technische Meldungen.
     if (!Number.isFinite(n) || n < MIN_GOAL || n > MAX_GOAL) {
-      showToast({
-        type: "info",
-        title: "Ungültiges Ziel",
-        message: `Bitte gib ein Ziel zwischen ${MIN_GOAL} und ${MAX_GOAL} ein.`,
-      });
+      showToast({ type: "info", title: "Ungültiges Ziel", message: `Bitte gib ein Ziel zwischen ${MIN_GOAL} und ${MAX_GOAL} ein.` });
       setGoalInput(String(goal));
       setIsEditingGoal(false);
       Keyboard.dismiss();
       return;
     }
-
     try {
       setSaving(true);
-
       await setDailyGoal(uid, n);
-
       if (!isMountedRef.current) return;
-
       setGoal(n);
       setIsEditingGoal(false);
       Keyboard.dismiss();
-
-      showToast({
-        type: "success",
-        title: "Gespeichert",
-        message: "Dein tägliches Schrittziel wurde aktualisiert.",
-      });
+      showToast({ type: "success", title: "Gespeichert", message: "Dein tägliches Schrittziel wurde aktualisiert." });
     } catch {
-      showToast({
-        type: "error",
-        title: "Speichern fehlgeschlagen",
-        message: "Dein Ziel konnte nicht gespeichert werden. Bitte versuche es später erneut.",
-      });
+      showToast({ type: "error", title: "Speichern fehlgeschlagen", message: "Dein Ziel konnte nicht gespeichert werden." });
     } finally {
       if (isMountedRef.current) setSaving(false);
     }
   }, [uid, isOnline, goalInput, goal, MIN_GOAL, MAX_GOAL]);
 
-  /**
-   * Logout:
-   * - Zeigt eine Bestätigung (UI-Dialog).
-   */
   const onLogout = useCallback(() => {
     Alert.alert("Abmelden", "Möchtest du dich wirklich abmelden?", [
       { text: "Abbrechen", style: "cancel" },
@@ -242,23 +140,19 @@ export default function Profil() {
             await logout();
             router.replace("/(auth)/login");
           } catch {
-            showToast({
-              type: "error",
-              title: "Abmelden fehlgeschlagen",
-              message: "Bitte versuche es später erneut.",
-            });
+            showToast({ type: "error", title: "Abmelden fehlgeschlagen", message: "Bitte versuche es später erneut." });
           }
         },
       },
     ]);
   }, []);
 
-  /**
-   * Initialer Load (und bei UID-Wechsel).
-   */
-  useEffect(() => {
-    load().catch(() => {});
-  }, [load]);
+  useEffect(() => { load().catch(() => {}); }, [load]);
+
+  // NEU: Helper für Impressum Links
+  const openLink = (url: string) => {
+    Linking.openURL(url).catch((err) => console.error("Error opening link", err));
+  };
 
   const goalDisplayText = saving ? "..." : goalPretty;
 
@@ -266,7 +160,6 @@ export default function Profil() {
     <ScrollView style={styles.container} showsVerticalScrollIndicator={false}>
       <View style={styles.headerSpacer} />
 
-      {/* Profil Header Card */}
       <LinearGradient colors={["#5b72ff", "#8b5cf6"]} style={styles.heroCard}>
         <View style={styles.profileInfo}>
           <View style={styles.avatarCircle}>
@@ -296,7 +189,6 @@ export default function Profil() {
         </View>
       </LinearGradient>
 
-      {/* Persönliche Einstellungen */}
       <Text style={styles.sectionTitle}>Persönliche Einstellungen</Text>
       <View style={styles.settingsGroup}>
         <Pressable style={styles.settingItem} onPress={() => router.push("/buddy" as any)}>
@@ -312,7 +204,6 @@ export default function Profil() {
             <Ionicons name="locate-outline" size={22} color="#475569" />
             <Text style={styles.settingLabel}>Tägliches Schrittziel</Text>
           </View>
-
           {isEditingGoal ? (
             <View style={styles.inputRow}>
               <TextInput
@@ -344,7 +235,6 @@ export default function Profil() {
         </View>
       </View>
 
-      {/* App Einstellungen */}
       <Text style={styles.sectionTitle}>App-Einstellungen</Text>
       <View style={styles.settingsGroup}>
         <View style={styles.settingItem}>
@@ -355,10 +245,11 @@ export default function Profil() {
           <Switch value={true} trackColor={{ false: "#cbd5e1", true: "#5b72ff" }} />
         </View>
 
-        <Pressable style={[styles.settingItem, styles.noBorder]} onPress={() => router.push("/impressum" as any)}>
+        {/* --- GEÄNDERT: Öffnet jetzt das Modal --- */}
+        <Pressable style={[styles.settingItem, styles.noBorder]} onPress={() => setShowImpressum(true)}>
           <View style={styles.settingIconText}>
             <Ionicons name="information-circle-outline" size={22} color="#475569" />
-            <Text style={styles.settingLabel}>Impressum</Text>
+            <Text style={styles.settingLabel}>Impressum & Rechtliches</Text>
           </View>
           <Ionicons name="chevron-forward" size={20} color="#cbd5e1" />
         </Pressable>
@@ -369,6 +260,91 @@ export default function Profil() {
       </Pressable>
 
       <View style={{ height: 40 }} />
+
+      {/* --- NEU: IMPRESSUM MODAL --- */}
+      <Modal visible={showImpressum} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setShowImpressum(false)}>
+        <View style={styles.modalContainer}>
+          <View style={styles.modalHeader}>
+             <Text style={styles.modalTitle}>Impressum</Text>
+             <TouchableOpacity onPress={() => setShowImpressum(false)} style={styles.closeButton}>
+                <Ionicons name="close" size={24} color="#334155" />
+             </TouchableOpacity>
+          </View>
+          
+          <ScrollView contentContainerStyle={styles.modalContent} showsVerticalScrollIndicator={false}>
+             
+             {/* 1. ANGABEN */}
+             <View style={styles.impSection}>
+               <Text style={styles.impTitle}>Angaben gemäß § 5 DDG</Text>
+               <Text style={styles.impText}>
+                 StepQuest ist ein nicht-kommerzielles, studentisches Projekt im Rahmen des Studiums an der Hochschule Ruhr West.
+               </Text>
+               <Text style={[styles.impSubTitle, { marginTop: 12 }]}>Anschrift des Projekts:</Text>
+               <Text style={styles.impText}>
+                 Hochschule Ruhr West{"\n"}
+                 z. H. Projektgruppe StepQuest{"\n"}
+                 Duisburger Straße 100{"\n"}
+                 45479 Mülheim an der Ruhr
+               </Text>
+               <Text style={[styles.impSubTitle, { marginTop: 12 }]}>Vertreten durch:</Text>
+               <Text style={styles.impText}>Jonas Wilksch{"\n"}Paul Dinkheller</Text>
+             </View>
+
+             {/* 2. KONTAKT */}
+             <View style={styles.impSection}>
+               <Text style={styles.impTitle}>Kontakt</Text>
+               <View style={styles.contactBox}>
+                 <Text style={styles.contactLabel}>Jonas Wilksch:</Text>
+                 <TouchableOpacity onPress={() => openLink("mailto:jonas.wilksch@stud.hs-ruhrwest.de")}>
+                    <Text style={styles.linkText}>jonas.wilksch@stud.hs-ruhrwest.de</Text>
+                 </TouchableOpacity>
+                 <TouchableOpacity onPress={() => openLink("tel:+4915225293135")}>
+                    <Text style={styles.linkText}>+49 152 2529 3135</Text>
+                 </TouchableOpacity>
+               </View>
+
+               <View style={[styles.contactBox, { marginTop: 10 }]}>
+                 <Text style={styles.contactLabel}>Paul Dinkheller:</Text>
+                 <TouchableOpacity onPress={() => openLink("mailto:paul.dinkheller@stud.hs-ruhrwest.de")}>
+                    <Text style={styles.linkText}>paul.dinkheller@stud.hs-ruhrwest.de</Text>
+                 </TouchableOpacity>
+                 <TouchableOpacity onPress={() => openLink("tel:+4915757311150")}>
+                    <Text style={styles.linkText}>+49 157 5731 1150</Text>
+                 </TouchableOpacity>
+               </View>
+             </View>
+
+             {/* 3. HAFTUNG & GESUNDHEIT */}
+             <View style={styles.impSection}>
+               <Text style={styles.impTitle}>Haftung & Gesundheit</Text>
+               <Text style={styles.impSubTitle}>Haftungsausschluss</Text>
+               <Text style={styles.impText}>
+                 Die Inhalte dieser App wurden mit größter Sorgfalt erstellt. Für die Richtigkeit, Vollständigkeit und Aktualität können wir keine Gewähr übernehmen. Dies ist ein reines Lernprojekt.
+               </Text>
+               <Text style={[styles.impSubTitle, { marginTop: 12 }]}>Wichtiger Gesundheitshinweis</Text>
+               <Text style={styles.impText}>
+                 Die Nutzung erfolgt auf eigene Gefahr. Bitte achten Sie bei der Nutzung (insbesondere beim Blick auf das Display) stets auf den Straßenverkehr. Konsultieren Sie bei gesundheitlichen Bedenken einen Arzt.
+               </Text>
+             </View>
+
+             {/* 4. DATENSCHUTZ */}
+             <View style={styles.impSection}>
+               <Text style={styles.impTitle}>Datenschutz (Kurzfassung)</Text>
+               <Text style={styles.impText}>
+                 • <Text style={{fontWeight:'700'}}>Login:</Text> Wir nutzen Firebase Auth (E-Mail/User-ID).{"\n"}
+                 • <Text style={{fontWeight:'700'}}>Schritte:</Text> Werden zur Spielberechnung gespeichert (Firestore).{"\n"}
+                 • <Text style={{fontWeight:'700'}}>Standort (GPS):</Text> Wird NUR während eines aktiv gestarteten Trainings genutzt, um die Distanz zu messen. Es werden keine dauerhaften Bewegungsprofile erstellt.
+               </Text>
+             </View>
+
+             <View style={{alignItems: 'center', marginTop: 20, marginBottom: 40}}>
+                <Text style={{color: '#94a3b8', fontSize: 12}}>© 2024-2026 StepQuest Team</Text>
+                <Text style={{color: '#94a3b8', fontSize: 12}}>Hochschule Ruhr West</Text>
+             </View>
+          </ScrollView>
+        </View>
+      </Modal>
+
     </ScrollView>
   );
 }
@@ -470,4 +446,18 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   logoutButtonText: { color: "#ef4444", fontWeight: "800", fontSize: 15 },
+
+  // --- STYLES FÜR MODAL ---
+  modalContainer: { flex: 1, backgroundColor: '#fcfcfc' },
+  modalHeader: { padding: 20, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderBottomWidth: 1, borderBottomColor: '#f1f5f9', backgroundColor: 'white' },
+  modalTitle: { fontSize: 20, fontWeight: '800', color: '#1e293b' },
+  closeButton: { padding: 4 },
+  modalContent: { padding: 20 },
+  impSection: { marginBottom: 30 },
+  impTitle: { fontSize: 16, fontWeight: '800', color: '#1e293b', marginBottom: 10, textTransform: 'uppercase' },
+  impSubTitle: { fontSize: 14, fontWeight: '700', color: '#334155', marginBottom: 4 },
+  impText: { fontSize: 14, color: '#64748b', lineHeight: 22 },
+  contactBox: { backgroundColor: '#f8fafc', padding: 12, borderRadius: 10, borderWidth: 1, borderColor: '#e2e8f0' },
+  contactLabel: { fontSize: 14, fontWeight: '700', color: '#0f172a', marginBottom: 2 },
+  linkText: { fontSize: 14, color: '#3b82f6', lineHeight: 22, fontWeight: '600' },
 });
