@@ -20,13 +20,12 @@ export default function TabLayout() {
         }}
       />
 
-      {/* NEU: Buddy Tab */}
+      {/* Buddy Tab */}
       <Tabs.Screen
         name="buddy"
         options={{
           title: "BUDDY",
           tabBarIcon: ({ color, size }) => (
-            // "accessibility-outline" passt optisch sehr gut zu einem Buddy/Charakter
             <Ionicons name="accessibility-outline" size={size} color={color} />
           ),
         }}
