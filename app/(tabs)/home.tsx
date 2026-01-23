@@ -34,6 +34,25 @@ const STORAGE_DAY_KEY = "stepquest.today.dayKey";
 const STORAGE_STEPS_KEY = "stepquest.today.steps";
 const STORAGE_GOAL_KEY = "stepquest.today.cachedGoal";
 
+// --- HILFSFUNKTION FÜR DISTANZ (Haversine Formel) ---
+function getDistanceFromLatLonInKm(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const R = 6371; // Radius der Erde in km
+  const dLat = deg2rad(lat2 - lat1);
+  const dLon = deg2rad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(deg2rad(lat1)) * Math.cos(deg2rad(lat2)) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const d = R * c; // Distanz in km
+  return d;
+}
+
+function deg2rad(deg: number) {
+  return deg * (Math.PI / 180);
+}
+// ----------------------------------------------------
+
 function getDayKey(d: Date) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -72,9 +91,13 @@ export default function Home() {
   const [refreshing, setRefreshing] = useState(false);
 
   // GPS / Training State
-  const [isTracking, setIsTracking] = useState(false); // Modal sichtbar?
-  const [gpsData, setGpsData] = useState<{ speed: number; altitude: number; accuracy: number } | null>(null);
+  const [isTracking, setIsTracking] = useState(false);
+  const [gpsData, setGpsData] = useState<{ speed: number; distance: number; accuracy: number } | null>(null);
+  
+  // Refs für GPS Berechnung
   const gpsSubscriptionRef = useRef<Location.LocationSubscription | null>(null);
+  const lastLocationRef = useRef<{ lat: number; lon: number } | null>(null);
+  const totalDistanceRef = useRef(0);
 
   // Weekly Data
   const [weeklySteps, setWeeklySteps] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
@@ -111,35 +134,51 @@ export default function Home() {
 
   const progress = useMemo(() => Math.min(steps / Math.max(1, goal), 1), [steps, goal]);
 
-  // Wochenkilometer Berechnung (Schätzung für Hintergrund)
   const totalWeeklySteps = weeklySteps.reduce((acc, curr) => acc + curr, 0);
   const totalWeeklyKm = (totalWeeklySteps * 0.00075).toFixed(1).replace(".", ",");
 
   // --- GPS LOGIK: START ---
   const startGpsTracking = async () => {
-    // 1. Berechtigung prüfen
     const { status } = await Location.requestForegroundPermissionsAsync();
     if (status !== 'granted') {
       Alert.alert("GPS Fehler", "Zugriff auf Standort verweigert.");
       return;
     }
 
-    setIsTracking(true); // Modal öffnen
+    // Reset Tracking Values
+    totalDistanceRef.current = 0;
+    lastLocationRef.current = null;
+    setIsTracking(true); 
 
-    // 2. Sensor starten
     try {
       const sub = await Location.watchPositionAsync(
         {
-          accuracy: Location.Accuracy.High, // WICHTIG: Hohe Genauigkeit für den Sensor
-          timeInterval: 1000, // Jede Sekunde Update
-          distanceInterval: 1, // Jeden Meter Update
+          accuracy: Location.Accuracy.High,
+          timeInterval: 1000, 
+          distanceInterval: 2, // Nur Update wenn man sich 2m bewegt hat (reduziert zittern)
         },
         (location) => {
-          // Live Daten vom Sensor
+          const { latitude, longitude, speed, accuracy } = location.coords;
+
+          // Distanz berechnen
+          if (lastLocationRef.current) {
+            const dist = getDistanceFromLatLonInKm(
+              lastLocationRef.current.lat,
+              lastLocationRef.current.lon,
+              latitude,
+              longitude
+            );
+            // Plausibilitätscheck: Nicht addieren wenn Sprung zu groß/klein (GPS Noise)
+            if (dist > 0.002 && dist < 0.5) { 
+               totalDistanceRef.current += dist;
+            }
+          }
+          lastLocationRef.current = { lat: latitude, lon: longitude };
+
           setGpsData({
-            speed: location.coords.speed && location.coords.speed > 0 ? location.coords.speed * 3.6 : 0, // m/s in km/h umrechnen
-            altitude: location.coords.altitude || 0,
-            accuracy: location.coords.accuracy || 0,
+            speed: speed && speed > 0 ? speed * 3.6 : 0, // km/h
+            distance: totalDistanceRef.current, // km
+            accuracy: accuracy || 0,
           });
         }
       );
@@ -324,11 +363,7 @@ export default function Home() {
         const res = await upsertDailyStepsAndDetectGoal(uid, currentSteps, goalRef.current);
         if (res.goalJustReached) {
           await playDailyGoalReachedFeedback();
-          
-          // --- NEU: Merkzettel für Buddy Animation setzen ---
           await AsyncStorage.setItem("stepquest.buddy_reward_pending", "true");
-          // --------------------------------------------------
-
           showToast({ type: "success", title: "Tagesziel erreicht", message: `Du hast ${goalRef.current} Schritte geschafft.` });
         }
       }
@@ -384,7 +419,6 @@ export default function Home() {
     if (pollingTimerRef.current) clearInterval(pollingTimerRef.current);
     pollingTimerRef.current = setInterval(() => {
       checkMidnightResetIfNeeded().catch(()=>{});
-      // Resubscribe logic if needed...
     }, POLL_INTERVAL_MS);
   }, [ensurePedometerPermission, startWatchStepCount, checkMidnightResetIfNeeded]);
 
@@ -405,11 +439,10 @@ export default function Home() {
     })().catch(() => {});
     return () => {
       stopSensors();
-      stopGpsTracking(); // Cleanup GPS
+      stopGpsTracking(); 
     };
   }, []);
 
-  // --- RENDER ---
   return (
     <ScrollView
       style={styles.container}
@@ -455,14 +488,12 @@ export default function Home() {
         </View>
       </LinearGradient>
 
-      {/* --- NEUER BUTTON FÜR DEN GPS SENSOR --- */}
       <TouchableOpacity style={styles.startTrainingButton} onPress={startGpsTracking}>
         <LinearGradient colors={["#10b981", "#059669"]} style={styles.trainingGradient} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}>
           <Ionicons name="play-circle" size={24} color="white" />
           <Text style={styles.trainingButtonText}>GPS Training starten</Text>
         </LinearGradient>
       </TouchableOpacity>
-      {/* -------------------------------------- */}
 
       <View style={styles.statsRow}>
         <View style={styles.miniCard}>
@@ -527,11 +558,11 @@ export default function Home() {
 
       <View style={{ height: 40 }} />
 
-      {/* --- GPS TRAINING MODAL (DER ECHTE SENSOR-EINSATZ) --- */}
+      {/* --- LIVE DASHBOARD MODAL --- */}
       <Modal visible={isTracking} animationType="slide" presentationStyle="pageSheet">
         <View style={styles.modalContainer}>
           <Text style={styles.modalTitle}>Aktives Training</Text>
-          <Text style={styles.modalSubtitle}>GPS Sensor ist aktiv</Text>
+          <Text style={styles.modalSubtitle}>GPS Tracking läuft...</Text>
 
           <View style={styles.sensorDisplay}>
              {gpsData ? (
@@ -540,10 +571,19 @@ export default function Home() {
                    <Text style={styles.sensorLabel}>Geschwindigkeit:</Text>
                    <Text style={styles.sensorValue}>{gpsData.speed.toFixed(1)} km/h</Text>
                  </View>
+                 
+                 {/* NEU: Distanz statt Höhe */}
                  <View style={styles.sensorRow}>
-                   <Text style={styles.sensorLabel}>Höhe:</Text>
-                   <Text style={styles.sensorValue}>{gpsData.altitude.toFixed(1)} m</Text>
+                   <Text style={styles.sensorLabel}>Distanz (GPS):</Text>
+                   <Text style={styles.sensorValue}>{gpsData.distance.toFixed(2)} km</Text>
                  </View>
+                 
+                 {/* NEU: Schritte live im Modal */}
+                 <View style={styles.sensorRow}>
+                    <Text style={styles.sensorLabel}>Schritte:</Text>
+                    <Text style={[styles.sensorValue, { color: '#5b72ff' }]}>{steps}</Text>
+                 </View>
+
                  <View style={styles.sensorRow}>
                    <Text style={styles.sensorLabel}>Genauigkeit:</Text>
                    <Text style={styles.sensorValue}>+/- {gpsData.accuracy.toFixed(1)} m</Text>
@@ -562,8 +602,6 @@ export default function Home() {
           </TouchableOpacity>
         </View>
       </Modal>
-      {/* ----------------------------------------------------- */}
-
     </ScrollView>
   );
 }
@@ -587,12 +625,9 @@ const styles = StyleSheet.create({
   progressBarBg: { flex: 1, height: 8, backgroundColor: "rgba(255,255,255,0.2)", borderRadius: 4, marginRight: 10 },
   progressBarFill: { height: 8, backgroundColor: "white", borderRadius: 4 },
   progressPercent: { color: "white", fontWeight: "700", fontSize: 12 },
-
-  // NEUE STYLES FÜR DEN BUTTON UND MODAL
   startTrainingButton: { marginHorizontal: 20, marginBottom: 20, shadowColor: "#10b981", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.3, shadowRadius: 8, elevation: 5 },
   trainingGradient: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 16, borderRadius: 20, gap: 10 },
   trainingButtonText: { color: 'white', fontWeight: '800', fontSize: 16 },
-
   modalContainer: { flex: 1, paddingTop: 60, paddingHorizontal: 30, backgroundColor: '#f8fafc' },
   modalTitle: { fontSize: 24, fontWeight: '900', color: '#1e293b', textAlign: 'center', marginBottom: 10 },
   modalSubtitle: { fontSize: 16, color: '#64748b', textAlign: 'center', marginBottom: 40 },
@@ -603,8 +638,6 @@ const styles = StyleSheet.create({
   loadingContainer: { alignItems: 'center', padding: 20 },
   stopButton: { backgroundColor: '#ef4444', paddingVertical: 18, borderRadius: 20, alignItems: 'center', shadowColor: "#ef4444", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.3, shadowRadius: 8, elevation: 5 },
   stopButtonText: { color: 'white', fontWeight: '800', fontSize: 16 },
-  // ------------------------------------
-
   statsRow: { flexDirection: "row", justifyContent: "space-between", marginHorizontal: 20, marginBottom: 20 },
   miniCard: { flex: 0.48, backgroundColor: "white", padding: 16, borderRadius: 20, borderWidth: 1, borderColor: "#f1f5f9", alignItems: "center" },
   miniIconBg: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", marginBottom: 8 },

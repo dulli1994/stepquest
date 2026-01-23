@@ -1,50 +1,71 @@
-# Welcome to your Expo app 👋
+# StepQuest - Schrittzähler-App mit Gamification
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+**Android** 
 
-## Get started
+ 1. Voraussetzungen
 
-1. Install dependencies
+Um das Projekt zu bauen und auszuführen, müssen folgende Tools installiert sein:
 
-   ```bash
-   npm install
-   ```
+Node.js: LTS Version empfohlen (z.B. v18.x oder v20.x).
 
-2. Start the app
+npm: Wird automatisch mit Node.js installiert.
 
-   ```bash
-   npx expo start
-   ```
+Git: Zur Versionsverwaltung.
 
-In the output, you'll find options to open the app in a
+EAS CLI: Für den Cloud-Build Prozess (`npm install -g eas-cli`).
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+Expo Account: Ein Account auf [expo.dev](https://expo.dev), der mit dem Projekt verknüpft ist.
 
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
 
-## Get a fresh project
 
-When you're ready, run:
+ 2. Installation der Abhängigkeiten
+
+Befolge diese Schritte genau, um Konflikte mit Peer-Dependencies (insb. `expo-audio` und `expo-asset`) zu vermeiden.
+
+1.  **Repository klonen:**
+    ```bash
+    git clone <DEINE-REPO-URL>
+    cd stepquest
+    ```
+
+2.  **Abhängigkeiten installieren:**
+    Führe im Hauptverzeichnis folgenden Befehl aus:
+    ```bash
+    npm install
+    ```
+
+3.  **Wichtige Peer-Dependencies prüfen:**
+    Das Projekt nutzt native Module, die zwingend `expo-asset` benötigen. Stelle sicher, dass dieses korrekt installiert ist:
+    ```bash
+    npx expo install expo-asset
+    ```
+
+---
+
+3. App erstellen und starten (Android Build)
+
+Da die App native Funktionen (Health Connect, Audio) nutzt, kann sie **nicht** über die Standard Expo Go App gestartet werden. Es muss ein Android-Build erzeugt werden.
+
+### Option A: Cloud Build (Empfohlen)
+Wir verwenden EAS Build, um eine installierbare APK (Preview) zu erzeugen.
+
+1.  **Login bei Expo:**
+    ```bash
+    eas login
+    ```
+
+2.  **Build starten:**
+    Führe folgenden Befehl aus, um den Build in der Cloud zu starten:
+    ```bash
+    eas build --profile preview --platform android
+    ```
+    *(Falls es Cache-Probleme gibt, hänge `--clear-cache` an)*
+
+3.  **Installation:**
+    Nach Abschluss des Builds (ca. 10-20 Min) erhältst du einen QR-Code im Terminal. Scanne diesen, um die App auf deinem Android-Gerät herunterzuladen und zu installieren.
+
+### Option B: Lokaler Start (Nur mit Android Studio)
+Falls Android Studio und das Android SDK lokal eingerichtet sind, kann ein lokaler Development-Build erzeugt werden:
 
 ```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+npx expo run:android
