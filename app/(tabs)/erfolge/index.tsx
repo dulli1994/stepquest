@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from "expo-linear-gradient";
-import { useFocusEffect } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { collection, getDocs, orderBy, query } from "firebase/firestore";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -14,9 +14,11 @@ import {
   View,
 } from "react-native";
 
-import { useToast } from "../../src/components/ToastProvider";
-import { getMyBest, getUser } from "../../src/services/db";
-import { auth, db } from "../../src/services/firebase";
+import { useToast } from "../../../src/components/ToastProvider";
+import { getMyBest, getUser } from "../../../src/services/db";
+import { auth, db } from "../../../src/services/firebase";
+
+
 
 /**
  * Konfiguration: Belohnungen (lesbare Namen) pro Achievement-Teilstring.
@@ -314,21 +316,26 @@ export default function Erfolge() {
           const rewardName = getRewardName(item.id);
 
           const ids = (item.unlockItemIds ?? []).filter((x) => typeof x === "string" && x.trim().length > 0);
-          const shown = ids.slice(0, 3);
-          const rest = ids.length - shown.length;
-          const itemsText = ids.length === 0 ? "Keine Items" : rest > 0 ? `${shown.join(" · ")}  +${rest}` : shown.join(" · ");
-          const statusText = item.isUnlocked ? "Freigeschaltet" : `Noch ${formatInt(item.remaining)} Schritte`;
-          const toastTitle = item.title?.trim() ? item.title.trim() : "Achievement";
+
+          // Payload für Detail (damit es offline sofort Infos hat)
+          const payload = {
+            id: item.id,
+            title: item.title,
+            stepsRequired: needed,
+            unlockItemIds: ids,
+            isUnlocked: item.isUnlocked,
+            pct: item.pct,
+            remaining: item.remaining,
+            myBest,
+            rewardName,
+          };
 
           return (
             <TouchableOpacity
               activeOpacity={0.85}
               onPress={() => {
-                showToast({
-                  type: item.isUnlocked ? "success" : "info",
-                  title: toastTitle,
-                  message: `${itemsText} — ${statusText}`,
-                });
+                const data = encodeURIComponent(JSON.stringify(payload));
+                router.push({ pathname: "/(tabs)/erfolge/[id]", params: { id: item.id, data } });
               }}
             >
               <View style={styles.itemCard}>
@@ -337,7 +344,6 @@ export default function Erfolge() {
                 </View>
 
                 <View style={styles.itemTextCol}>
-                  {/* --- NEU: Titel und Badge in EINER Zeile --- */}
                   <View style={styles.titleRow}>
                     <Text style={styles.itemTitle} numberOfLines={1}>
                       {item.title}
@@ -401,7 +407,7 @@ const styles = StyleSheet.create({
   listContent: {
     paddingBottom: 24,
     paddingHorizontal: 0,
-     paddingTop: 0,
+    paddingTop: 0,
   },
 
   headerSpacer: { height: 60 },
@@ -478,19 +484,18 @@ const styles = StyleSheet.create({
 
   itemTextCol: { flex: 1, justifyContent: "center" },
 
-  // --- Styles für Title Row ---
   titleRow: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap", // Damit es umbricht, falls beides zu lang ist
+    flexWrap: "wrap",
     marginBottom: 2,
   },
-  
-  itemTitle: { 
-    fontSize: 14, 
-    fontWeight: "900", 
+
+  itemTitle: {
+    fontSize: 14,
+    fontWeight: "900",
     color: "#0f172a",
-    marginRight: 8, // Abstand zum Badge rechts daneben
+    marginRight: 8,
   },
 
   rewardBadge: {
@@ -507,9 +512,8 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: "700",
     color: "#3b82f6",
-    maxWidth: 140, // Maximale Breite, damit der Titel nicht komplett verdrängt wird
+    maxWidth: 140,
   },
-  // -------------------------
 
   itemSub: { fontSize: 12, color: "#64748b", fontWeight: "700" },
 

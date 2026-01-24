@@ -20,7 +20,6 @@ export default function TabLayout() {
         }}
       />
 
-      {/* Buddy Tab */}
       <Tabs.Screen
         name="buddy"
         options={{
@@ -41,6 +40,7 @@ export default function TabLayout() {
         }}
       />
 
+      {/* ✅ Erfolge-Tab zeigt automatisch app/(tabs)/erfolge/index.tsx */}
       <Tabs.Screen
         name="erfolge"
         options={{
