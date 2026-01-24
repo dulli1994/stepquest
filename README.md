@@ -11,6 +11,13 @@ StepQuest ist eine Android-App, die Schritte erfasst und daraus Gamification-Ele
 - **Schritt-Tracking**
   - Schritt-Erfassung und tägliche Auswertung
   - Hintergrund-Sync (Background Task) zur Aktualisierung im Backend
+- **GPS-Tracking (optional)**
+  - Distanz/Bewegung via Standort-Updates (nur wenn im Profil aktiviert)
+  - Start/Stop und Berechtigungs-Handling (Foreground Location Permission)
+- **Sensoren & Aktoren**
+  - **Sensoren:** Pedometer (Schritte) und GPS/Standort (Distanz/Bewegung – optional, per Setting aktivierbar)
+  - **Aktoren:** Vibration/Haptics und Sound als Feedback beim **Erreichen des Tagesziels**
+
 - **Gamification**
   - Tagesziel & Streak
   - Achievements/Erfolge mit Master–Detail-Ansicht
@@ -52,7 +59,7 @@ StepQuest ist eine Android-App, die Schritte erfasst und daraus Gamification-Ele
 - `src/services/db.ts` – Firestore-Operationen (User/Score/Stats/Leaderboard)
 - `src/services/achievements.ts` – Achievement-Logik/Unlocking
 - `src/services/notifications.ts` – Notifications (Permission + Schedule/Cancel Daily Reminder)
-- `src/services/feedback.ts` – Feedback (z.B. Haptics/Audio bei Events)
+- `src/services/feedback.ts` – Feedback (Haptics/Vibration + Audio/Sound beim Erreichen des Tagesziels)
 
 ### Background Tasks
 
@@ -208,6 +215,28 @@ Wenn du ein eigenes Firebase-Projekt verwenden möchtest, ersetze dort die `fire
   Tageswerte (Schritte pro Tag)
 
 Die konkrete Implementierung (Fields/Updates/Transaktionen) liegt in `src/services/db.ts` und `src/services/achievements.ts`.
+
+---
+
+## Nützliche Scripts
+
+- Start (Metro):
+
+```bash
+npm start
+```
+
+- Android (lokal build/run):
+
+```bash
+npm run android
+```
+
+- Lint:
+
+```bash
+npm run lint
+```
 
 ---
 
