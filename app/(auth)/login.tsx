@@ -7,61 +7,62 @@ import { showToast } from "../../src/components/ToastProvider";
 import { login } from "../../src/services/auth";
 
 /**
- * Login Screen
+ * ============================================================================
+ * Screen: Login
+ * ============================================================================
+ * Aufgaben:
+ * - Login per E-Mail/Passwort ausführen (Firebase Auth über services/auth)
+ * - Vor dem Login prüfen, ob Internet da ist (NetInfo), damit wir offline sauber abbrechen
+ * - Fehler immer als Toast zeigen – ohne technische Firebase-Codes
  *
- * Offline-Anforderung (Aufgabenstellung):
- * - Bei fehlender Internetverbindung darf die App nicht abstürzen.
- * - Es soll eine benutzerfreundliche Fehlermeldung erscheinen (keine technischen Details).
- * - Die App muss offline nicht funktionsfähig sein, aber robust reagieren.
- *
- * Wichtiger Hinweis zur Error-Strategie:
- * - login(...) aus src/services/auth wirft bereits benutzerfreundliche Fehlerobjekte:
- *   { title: string; message: string }
- * - Deshalb wird hier bewusst keine technische Firebase-Fehleranalyse mehr gemacht.
+ * Wichtige Idee:
+ * - Der Auth-Service wirft schon "fertige" Fehlermeldungen für Nutzer:innen
+ *   (benutzerfreundlicher Fehlertext) (Error-Mapping)
+ * - Dieser Screen zeigt diese Meldungen nur noch an, statt selbst Firebase zu interpretieren
+ * ============================================================================
  */
 export default function LoginScreen() {
-  /**
-   * Form-State
-   */
+  // --------------------------------------------------------------------------
+  // Form-State: Was der/die Nutzer:in gerade tippt
+  // --------------------------------------------------------------------------
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
-  /**
-   * UI-State: verhindert Doppelklicks und zeigt "busy" an.
-   */
+  // --------------------------------------------------------------------------
+  // UI-State: verhindert Mehrfachklicks und zeigt "busy" (gerade am Arbeiten) (Busy-State)
+  // --------------------------------------------------------------------------
   const [busy, setBusy] = useState(false);
 
-  /**
-   * Online-State:
-   * Wird über NetInfo "best effort" ermittelt, um Login ohne Internet abzufangen.
-   */
+  // --------------------------------------------------------------------------
+  // Online-State: "best effort" Internet-Erkennung, damit wir Login offline blocken können
+  // (NetInfo = Netzwerk-Info / Verbindungsstatus) (NetInfo)
+  // --------------------------------------------------------------------------
   const [isOnline, setIsOnline] = useState(true);
 
-  /**
-   * Mounted-Guard:
-   * Verhindert setState nach Unmount (z. B. bei schneller Navigation).
-   */
+  // --------------------------------------------------------------------------
+  // Mounted-Guard: verhindert, dass wir nach einem schnellen Screen-Wechsel
+  // noch setState aufrufen (State-Update nach Unmount) (Mounted-Guard)
+  // --------------------------------------------------------------------------
   const isMountedRef = useRef(true);
 
   /**
    * Netzwerkstatus beobachten:
-   * - initialer Fetch (damit isOnline sofort korrekt ist)
-   * - Listener für Änderungen
-   *
-   * Hinweis:
-   * Der RootLayout zeigt zusätzlich ein globales Offline-Banner.
-   * Diese Screen-Logik ist trotzdem sinnvoll, um Login-Requests offline zu verhindern.
+   * - Erst einmal abfragen (damit isOnline sofort stimmt)
+   * - Dann Listener aktiv halten, um Wechsel mitzubekommen (Event-Listener)
    */
   useEffect(() => {
     isMountedRef.current = true;
 
     NetInfo.fetch()
       .then((state) => {
+        // "best effort": je nach Plattform/OS-Version sind manche Felder zuverlässiger als andere
+        // Wir nehmen das beste Signal, das wir kriegen (Fallback-Logik) (Fallback)
         const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
         if (isMountedRef.current) setIsOnline(online);
       })
       .catch(() => {
-        // Falls NetInfo fehlschlägt, bleiben wir konservativ bei "online".
+        // Wenn NetInfo selbst scheitert: lieber nicht hart "offline" annehmen,
+        // sonst blocken wir Login fälschlicherweise (konservatives Verhalten) (Conservative Default)
         if (isMountedRef.current) setIsOnline(true);
       });
 
@@ -78,16 +79,16 @@ export default function LoginScreen() {
 
   /**
    * Login-Handler:
-   * - Validiert Eingaben
-   * - Verhindert Login ohne Internet (freundliche Meldung)
-   * - Fängt Fehler ab und zeigt Toast statt technischer Meldungen
+   * - Validierung (nur das Nötigste, um unnötige Requests zu vermeiden)
+   * - Offline sofort freundlich abbrechen
+   * - Bei Fehlern: Toast mit Text aus dem Auth-Service
    */
   const onLogin = useCallback(async () => {
     if (busy) return;
 
     const trimmedEmail = email.trim();
 
-    // Einfache Client-Validierung, um unnötige Requests zu vermeiden.
+    // Kleine Vorprüfung, damit wir nicht mit leeren Feldern ans Backend gehen (Client-Validierung) (Validation)
     if (!trimmedEmail) {
       showToast({
         type: "info",
@@ -106,7 +107,9 @@ export default function LoginScreen() {
       return;
     }
 
-    // Offline-Check: App muss offline nicht funktionieren, aber soll sauber reagieren.
+    // Offline-Check:
+    // Ohne Internet würde der Login sowieso scheitern – wir sparen uns den Request
+    // und geben direkt eine klare Meldung (früher Abbruch) (Early Return)
     if (!isOnline) {
       showToast({
         type: "info",
@@ -119,29 +122,33 @@ export default function LoginScreen() {
     try {
       setBusy(true);
 
-      // Auth-Request (Netzwerk erforderlich).
-      // login(...) wirft bei Fehlern ein benutzerfreundliches Objekt { title, message }.
+      // Login-Request:
+      // Der Auth-Service wandelt technische Fehler bereits in Nutzertexte um
+      // (Fehlerübersetzung: aus Code -> verständlicher Text) (Error-Mapping)
       await login(trimmedEmail, password);
 
       // Navigation:
-      // RootLayout übernimmt das Auth-Gating, aber die direkte Navigation verbessert die UX.
+      // Nach erfolgreichem Login direkt in die App (Tab-Home) (Redirect)
       router.replace("/(tabs)/home");
     } catch (err: any) {
-      // Erwartet: { title, message } aus services/auth
+      // Erwartet ist ein "freundliches" Fehlerobjekt:
+      // { title: string; message: string } (Fehlerformat) (Error-Shape)
       showToast({
         type: "error",
         title: err?.title ?? "Login nicht möglich",
         message: err?.message ?? "Bitte versuche es später erneut.",
       });
     } finally {
+      // Wichtig: nur setState, wenn der Screen noch existiert
+      // (verhindert Warnungen/Crashes bei schnellem Navigieren) (Mounted-Guard)
       if (isMountedRef.current) setBusy(false);
     }
   }, [busy, email, password, isOnline]);
 
   /**
-   * UI:
-   * - Button wird deaktiviert, wenn busy oder offline
-   * - Button-Label passt sich an (busy/offline)
+   * Button-UI:
+   * - Deaktiviert, wenn gerade ein Login läuft oder wenn offline
+   * - Label passt sich an, damit man direkt versteht, warum es nicht geht (UI-Feedback)
    */
   const buttonDisabled = busy || !isOnline;
   const buttonLabel = busy ? "Bitte warten..." : !isOnline ? "Offline" : "Login";

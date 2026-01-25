@@ -3,18 +3,36 @@ import {
   getSdkStatus,
   initialize,
   openHealthConnectSettings,
-  requestPermission,
   readRecords,
+  requestPermission,
   SdkAvailabilityStatus,
 } from "react-native-health-connect";
 
 /**
- * Optionaler Storage-Key, um Permission-Dialog nicht bei jedem Start aufzurufen.
+ * ============================================================================
+ * Modul: Health Connect (Android) – Schritte auslesen
+ * ============================================================================
+ * Aufgaben:
+ * - Prüfen, ob Health Connect auf dem Gerät verfügbar ist (SDK Status).
+ * - Health Connect initialisieren (muss vor Reads/Permissions passieren).
+ * - Leserechte für Schritt-Daten anfragen (Steps) – optional inkl. Background Reads.
+ * - Heutige Schritte aus Health Connect lesen und Double-Counting vermeiden.
+ *
+ * Wichtige Besonderheit:
+ * - Health Connect bündelt Daten aus mehreren Apps (z. B. Samsung Health + Google Fit).
+ * - Wenn man einfach alles addiert, zählt man schnell doppelt (Daten-Duplikate).
+ * - Lösung hier: pro Datenquelle summieren und dann den größten Wert nehmen. (De-Duplizierung)
+ */
+
+/**
+ * Lokaler Marker, damit wir den Permission-Dialog nicht bei jedem App-Start öffnen.
+ * Das verhindert nervige Wiederholungen für den Nutzer. (Persistenz)
  */
 const HC_ASKED_KEY = "stepquest.hc.permissionsAsked";
 
 /**
- * YYYY-MM-DD
+ * Erzeugt einen Tages-Schlüssel im Format YYYY-MM-DD.
+ * Hinweis: Die Funktion ist hier aktuell nicht genutzt, kann aber für Caching helfen.
  */
 function getDayKey(d: Date) {
   const y = d.getFullYear();
@@ -23,6 +41,10 @@ function getDayKey(d: Date) {
   return `${y}-${m}-${day}`;
 }
 
+/**
+ * Liefert den Start des heutigen Tages als ISO-String.
+ * ISO-String = standardisiertes Datumsformat für APIs. (ISO 8601)
+ */
 function startOfDayISO(now: Date) {
   const d = new Date(now);
   d.setHours(0, 0, 0, 0);
@@ -31,8 +53,10 @@ function startOfDayISO(now: Date) {
 
 /**
  * Prüft, ob Health Connect auf dem Gerät verfügbar ist.
- * - Android 14+: im Framework
- * - Android 13 und tiefer: Health Connect App muss installiert/aktuell sein
+ *
+ * Technischer Hintergrund:
+ * - Android 14+: Health Connect ist meist im System integriert.
+ * - Android 13 und älter: Health Connect App muss vorhanden und aktuell sein.
  */
 export async function isHealthConnectAvailable(): Promise<boolean> {
   const status = await getSdkStatus();
@@ -40,7 +64,11 @@ export async function isHealthConnectAvailable(): Promise<boolean> {
 }
 
 /**
- * Initialisiert Health Connect. Muss vor readRecords/requestPermission passieren.
+ * Initialisiert Health Connect.
+ *
+ * Warum nötig?
+ * - Viele Health-Connect Funktionen funktionieren erst nach initialize().
+ * - Wir rufen das vor jedem Read/Permission-Flow auf, damit es robust bleibt.
  */
 export async function initHealthConnect(): Promise<boolean> {
   const status = await getSdkStatus();
@@ -49,27 +77,45 @@ export async function initHealthConnect(): Promise<boolean> {
     return initialize();
   }
 
-  // Optional: Bei "Update required" oder "Unavailable" kannst du den Nutzer in die Settings schicken.
-  // Achtung: auf manchen ROMs ist die UX hier unterschiedlich.
+  /**
+   * Falls Health Connect nicht verfügbar/aktuell ist:
+   * - Wir versuchen, den Nutzer in die passenden Einstellungen zu führen.
+   * - Danach geben wir "false" zurück, damit die App sauber abbricht,
+   *   statt später beim Lesen zu crashen. (Fail-Fast = früh abbrechen)
+   */
   try {
     await openHealthConnectSettings();
   } catch {
-    // Ignorieren
+    // Best effort: wenn das Öffnen nicht klappt, ignorieren wir es.
   }
 
   return false;
 }
 
 /**
- * Fordert Permissions für Steps + Background-Reads an.
- * BackgroundAccessPermission ist eine "Special Permission" in Health Connect. :contentReference[oaicite:4]{index=4}
+ * Fragt Berechtigungen (Zugriffsrechte) an, um Schritt-Daten lesen zu dürfen. (Permissions)
+ *
+ * includeBackground:
+ * - true: erlaubt Schritt-Lesen auch ohne aktiven Screen (Hintergrundzugriff).
+ * - false: nur Lesen, wenn die App aktiv ist.
  */
-export async function requestHealthConnectStepsPermissions(opts?: { includeBackground?: boolean }): Promise<boolean> {
+export async function requestHealthConnectStepsPermissions(opts?: {
+  includeBackground?: boolean;
+}): Promise<boolean> {
   const ok = await initHealthConnect();
   if (!ok) return false;
 
   const includeBackground = opts?.includeBackground ?? true;
 
+  /**
+   * Permission-Liste:
+   * - Steps: Leserechte für Schritt-Datensätze.
+   * - BackgroundAccessPermission: Sonderrecht, um auch im Hintergrund lesen zu dürfen.
+   *
+   * Hinweis:
+   * - BackgroundAccessPermission ist in Health Connect eine extra "Sonderfreigabe"
+   *   (nicht einfach nur ein normaler Steps-Read). (Special Permission)
+   */
   const permissions = [
     ...(includeBackground
       ? [
@@ -85,13 +131,33 @@ export async function requestHealthConnectStepsPermissions(opts?: { includeBackg
     },
   ];
 
+  /**
+   * requestPermission öffnet die System-UI und gibt zurück,
+   * welche Rechte am Ende wirklich gewährt wurden.
+   */
   const granted = await requestPermission(permissions);
-  const hasStepsRead = granted.some((p) => p.recordType === "Steps" && p.accessType === "read");
+
+  /**
+   * Wir prüfen gezielt, ob "Steps lesen" dabei ist.
+   * Hintergrundzugriff ist optional – Steps-Read ist das Minimum.
+   */
+  const hasStepsRead = granted.some(
+    (p) => p.recordType === "Steps" && p.accessType === "read"
+  );
+
   return hasStepsRead;
 }
 
 /**
- * Einmalige Permission-Anfrage (damit Home nicht jedes Mal das Permissions UI aufreißt).
+ * Führt die Permission-Anfrage nur einmal aus.
+ *
+ * Ziel:
+ * - Nutzer nicht bei jedem App-Start nerven.
+ * - Trotzdem beim ersten Start sinnvoll nach Rechten fragen.
+ *
+ * Wichtig:
+ * - Wir merken uns lokal, dass wir schon gefragt haben. (Persistenz)
+ * - Das bedeutet nicht, dass Permission wirklich erteilt wurde – nur, dass wir gefragt haben.
  */
 export async function ensureHealthConnectStepsPermissionOnce(): Promise<void> {
   const available = await isHealthConnectAvailable();
@@ -100,22 +166,30 @@ export async function ensureHealthConnectStepsPermissionOnce(): Promise<void> {
   const asked = await AsyncStorage.getItem(HC_ASKED_KEY);
   if (asked === "1") return;
 
-  // Erst markieren, wenn HC grundsätzlich verfügbar ist.
+  /**
+   * Wir speichern zuerst den Marker, damit wir bei App-Abbruch während des Dialogs
+   * nicht sofort wieder beim nächsten Start erneut fragen. (Persistenz)
+   */
   await AsyncStorage.setItem(HC_ASKED_KEY, "1");
 
-  // Permissions UI wird nur dann geöffnet, wenn noch nicht granted.
+  /**
+   * Öffnet nur dann wirklich den Permission-Dialog,
+   * wenn die Rechte noch nicht vorhanden sind.
+   */
   await requestHealthConnectStepsPermissions({ includeBackground: true });
 }
 
 /**
- * Liest "heute" Steps über Health Connect.
+ * Liest "heute" die Schritte über Health Connect.
  *
- * WICHTIG: Health Connect kann mehrere Data Origins haben (Samsung Health + Google Fit + …).
- * Viele Implementierungen "summieren alles" und overcounten dann. Siehe bekannte Reports. :contentReference[oaicite:5]{index=5}
+ * Wichtiger Stolperstein:
+ * - Health Connect kann mehrere Datenquellen liefern (z. B. Samsung Health und Google Fit).
+ * - Wenn man alle Datensätze einfach addiert, zählt man teils doppelt.
  *
- * Strategie hier:
- * - Wir summieren pro dataOrigin und nehmen dann den MAX-Wert.
- *   (Damit vermeidest du meistens Double-Counting über mehrere Apps.)
+ * Unsere Strategie:
+ * - Wir addieren pro Datenquelle separat.
+ * - Dann nehmen wir den größten Gesamtwert als "besten Kandidaten".
+ *   Das reduziert Doppelzählungen meist deutlich. (De-Duplizierung)
  */
 export async function readTodayStepsFromHealthConnect(): Promise<number | null> {
   const ok = await initHealthConnect();
@@ -125,6 +199,10 @@ export async function readTodayStepsFromHealthConnect(): Promise<number | null> 
   const startTime = startOfDayISO(now);
   const endTime = now.toISOString();
 
+  /**
+   * readRecords("Steps") liefert eine Liste von Step-Records
+   * in einem Zeitfenster (heute von 00:00 bis jetzt).
+   */
   const res = await readRecords("Steps", {
     timeRangeFilter: {
       operator: "between",
@@ -136,6 +214,10 @@ export async function readTodayStepsFromHealthConnect(): Promise<number | null> 
   const records = res?.records ?? [];
   if (records.length === 0) return 0;
 
+  /**
+   * Wir sammeln Summen pro Datenquelle.
+   * Datenquelle = welche App/Quelle den Datensatz geliefert hat. (Data Origin)
+   */
   const totalsByOrigin = new Map<string, number>();
 
   for (const r of records as any[]) {
@@ -144,8 +226,10 @@ export async function readTodayStepsFromHealthConnect(): Promise<number | null> 
 
     if (!origin || typeof count !== "number") continue;
 
-    // Optional: manche Geräte liefern "__platform" / "unknown" Origins -> rausfiltern.
-    // Siehe reale Fälle, wo das zu falschen Daten führt. :contentReference[oaicite:6]{index=6}
+    /**
+     * Manche Geräte liefern technische/unklare Origins wie "__platform".
+     * Diese können unzuverlässig sein, darum filtern wir sie optional aus.
+     */
     if (origin.includes("__platform")) continue;
 
     totalsByOrigin.set(origin, (totalsByOrigin.get(origin) ?? 0) + count);
@@ -153,6 +237,12 @@ export async function readTodayStepsFromHealthConnect(): Promise<number | null> 
 
   if (totalsByOrigin.size === 0) return 0;
 
+  /**
+   * Wir wählen den höchsten Summenwert als Ergebnis.
+   * Begründung:
+   * - Wenn zwei Apps denselben Schrittzähler spiegeln, hat oft eine Quelle "das Ganze"
+   *   und die andere Quelle ist nur ein Duplikat.
+   */
   let best = 0;
   for (const v of totalsByOrigin.values()) best = Math.max(best, v);
 
@@ -160,7 +250,11 @@ export async function readTodayStepsFromHealthConnect(): Promise<number | null> 
 }
 
 /**
- * Debug-Helfer (optional): zeigt dir, welche Origins heute Daten liefern.
+ * Debug-Helfer: zeigt, welche Datenquellen heute Schritte liefern.
+ *
+ * Zweck:
+ * - Wenn Zahlen "komisch" sind, kannst du prüfen, ob mehrere Quellen aktiv sind.
+ * - Du kannst damit auch sehen, ob "__platform" oder "unknown" auftaucht.
  */
 export async function getTodayStepsOriginsDebug(): Promise<Record<string, number>> {
   const ok = await initHealthConnect();
@@ -182,5 +276,6 @@ export async function getTodayStepsOriginsDebug(): Promise<Record<string, number
     if (!origin || typeof count !== "number") continue;
     out[origin] = (out[origin] ?? 0) + count;
   }
+
   return out;
 }

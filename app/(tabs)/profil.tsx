@@ -1,10 +1,3 @@
-import { Ionicons } from "@expo/vector-icons";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import NetInfo from "@react-native-community/netinfo";
-import { LinearGradient } from "expo-linear-gradient";
-import * as Location from "expo-location";
-import { router } from "expo-router";
-import { Pedometer } from "expo-sensors";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -21,6 +14,14 @@ import {
   View,
 } from "react-native";
 
+import { Ionicons } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import NetInfo from "@react-native-community/netinfo";
+import { LinearGradient } from "expo-linear-gradient";
+import * as Location from "expo-location";
+import { router } from "expo-router";
+import { Pedometer } from "expo-sensors";
+
 import { showToast } from "../../src/components/ToastProvider";
 import { logout } from "../../src/services/auth";
 import { getCurrentStreak, getDailyGoal, getUser, setDailyGoal } from "../../src/services/db";
@@ -33,8 +34,12 @@ import {
 } from "../../src/services/notifications";
 
 /**
- * Diese Keys müssen mit deiner Home-Seite übereinstimmen.
- * Home kann diese lokalen Settings auslesen, um GPS/Schrittzählung wirklich zu deaktivieren.
+ * ============================================================================
+ * Local Settings Keys (müssen mit Home übereinstimmen)
+ * ============================================================================
+ * Home liest diese Flags, um Sensoren/Tracking wirklich ein- oder auszuschalten.
+ * Die Profile-Page ist damit die zentrale Stelle, an der Nutzer Feature-Flags
+ * verändern.
  */
 const STORAGE_SETTINGS = {
   notificationsEnabled: "stepquest.settings.notificationsEnabled",
@@ -43,57 +48,101 @@ const STORAGE_SETTINGS = {
 } as const;
 
 /**
- * Begrenzt eine Zahl auf einen Wertebereich.
+ * Clamp für numerische Eingaben (z. B. Zielwerte).
  */
 function clamp(n: number, min: number, max: number) {
   return Math.max(min, Math.min(max, n));
 }
 
 export default function Profil() {
+  /**
+   * ==========================================================================
+   * Auth / Konstanten
+   * ==========================================================================
+   */
   const uid = auth.currentUser?.uid ?? null;
   const userEmail = auth.currentUser?.email ?? "User";
 
   const MIN_GOAL = 100;
-  const MAX_GOAL = 50000;
+  const MAX_GOAL = 50_000;
 
-  // UI
+  /**
+   * ==========================================================================
+   * UI State
+   * ==========================================================================
+   */
   const [loading, setLoading] = useState(true);
   const [savingGoal, setSavingGoal] = useState(false);
 
-  // Profil-Daten (Firestore)
   const [username, setUsername] = useState<string>("User");
   const [streak, setStreak] = useState(0);
 
-  // Goal edit
-  const [goal, setGoal] = useState<number>(10000);
+  /**
+   * Goal Edit State
+   * - goal: gespeicherter Wert (Firestore)
+   * - goalInput: TextInput Wert
+   * - isEditingGoal: UI-Modus
+   */
+  const [goal, setGoal] = useState<number>(10_000);
   const [goalInput, setGoalInput] = useState<string>("10000");
   const [isEditingGoal, setIsEditingGoal] = useState(false);
 
-  // Impressum
+  /**
+   * Impressum Modal
+   */
   const [showImpressum, setShowImpressum] = useState(false);
 
-  // Lokale Switches (offline-friendly)
+  /**
+   * ==========================================================================
+   * Lokale Switches (offline-friendly)
+   * ==========================================================================
+   * Diese Werte werden in AsyncStorage gespeichert, damit:
+   * - sie sofort verfügbar sind (auch offline)
+   * - Home sie beim Start laden kann (Sensoren korrekt ein/aus)
+   */
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(true);
   const [gpsEnabled, setGpsEnabled] = useState<boolean>(true);
   const [pedometerEnabled, setPedometerEnabled] = useState<boolean>(true);
 
-  // Busy flags (Double-Toggle vermeiden)
+  /**
+   * Busy Flags (Double-Toggle vermeiden)
+   */
   const [savingNotifications, setSavingNotifications] = useState(false);
   const [savingGps, setSavingGps] = useState(false);
   const [savingPedometer, setSavingPedometer] = useState(false);
 
-  // Online: nur relevant für Firestore Reads/Writes (Goal/Streak/Username)
+  /**
+   * Online Status (relevant für Firestore Reads/Writes)
+   */
   const [isOnline, setIsOnline] = useState(true);
 
-  // Guards
+  /**
+   * ==========================================================================
+   * Guards / Race-Condition Schutz
+   * ==========================================================================
+   */
   const isMountedRef = useRef(true);
+
+  /**
+   * loadSeqRef verhindert, dass "alte" Loads spätere Ergebnisse überschreiben.
+   * Beispiel: Online-Status wechselt, mehrere Loads starten, nur der letzte zählt.
+   */
   const loadSeqRef = useRef(0);
 
+  /**
+   * ==========================================================================
+   * Derived UI Values
+   * ==========================================================================
+   */
   const goalPretty = useMemo(() => goal.toLocaleString("de-DE"), [goal]);
   const goalDisplayText = savingGoal ? "..." : goalPretty;
 
   /**
-   * Netzwerkstatus beobachten (best effort).
+   * ==========================================================================
+   * Network Status (NetInfo)
+   * ==========================================================================
+   * Best effort: isInternetReachable kann auf manchen Geräten undefined sein,
+   * deshalb fallback auf isConnected.
    */
   useEffect(() => {
     isMountedRef.current = true;
@@ -104,6 +153,7 @@ export default function Profil() {
         if (isMountedRef.current) setIsOnline(online);
       })
       .catch(() => {
+        // Fallback: lieber "online" annehmen, als UI zu blockieren.
         if (isMountedRef.current) setIsOnline(true);
       });
 
@@ -119,7 +169,10 @@ export default function Profil() {
   }, []);
 
   /**
-   * Lokale Switch-Settings beim Start laden (offline-friendly).
+   * ==========================================================================
+   * Local Switch Settings Laden (AsyncStorage)
+   * ==========================================================================
+   * Default ist true, wenn kein Key existiert.
    */
   useEffect(() => {
     (async () => {
@@ -132,18 +185,20 @@ export default function Profil() {
 
         if (!isMountedRef.current) return;
 
-        // Defaults: true (wenn Key nicht existiert)
         if (nRaw !== null) setNotificationsEnabled(nRaw === "true");
         if (gRaw !== null) setGpsEnabled(gRaw === "true");
         if (pRaw !== null) setPedometerEnabled(pRaw === "true");
       } catch {
-        // Best effort: defaults bleiben true
+        // Best effort: Defaults bleiben aktiv.
       }
     })().catch(() => {});
   }, []);
 
   /**
-   * Hilfsfunktion: System Settings öffnen (best effort).
+   * ==========================================================================
+   * System Settings öffnen
+   * ==========================================================================
+   * Wird genutzt, wenn Permissions fehlen und der User manuell aktivieren muss.
    */
   const openSystemSettings = useCallback(async () => {
     try {
@@ -154,7 +209,14 @@ export default function Profil() {
   }, []);
 
   /**
-   * GPS Permission (Foreground reicht für euer Training-Tracking).
+   * ==========================================================================
+   * GPS Permission Handling (Sensor: Standort)
+   * ==========================================================================
+   *
+   * Wichtige Punkte:
+   * - Für euer Training reicht Foreground Permission.
+   * - Die Permission wird nur bei "aktivieren" geprüft/angefragt.
+   * - Wenn verweigert: Switch wird zurückgesetzt und Settings-Seite angeboten.
    */
   const ensureGpsPermission = useCallback(async () => {
     const current = await Location.getForegroundPermissionsAsync();
@@ -165,7 +227,17 @@ export default function Profil() {
   }, []);
 
   /**
-   * Pedometer Permission (Motion/Fitness).
+   * ==========================================================================
+   * Pedometer Permission Handling (Sensor: Motion/Fitness)
+   * ==========================================================================
+   *
+   * expo-sensors Pedometer:
+   * - isAvailableAsync: prüft, ob das Gerät/OS Step-Sensor unterstützt
+   * - requestPermissionsAsync: fragt Motion/Fitness Berechtigung an
+   *
+   * Wichtig:
+   * - Manche Geräte/Configs verhalten sich unterschiedlich (Android/iOS).
+   * - Daher: try/catch und "best effort" Fallback, ohne die App zu blockieren.
    */
   const ensurePedometerPermission = useCallback(async () => {
     const available = await Pedometer.isAvailableAsync();
@@ -182,15 +254,22 @@ export default function Profil() {
       const perm = await Pedometer.requestPermissionsAsync();
       return { ok: perm.granted === true };
     } catch {
-      // Best effort: manche Geräte/Configs brauchen keine explizite Permission
+      // Best effort: falls das OS keine explizite Permission erfordert.
       return { ok: true as const };
     }
   }, []);
 
   /**
-   * Profil-Daten laden (Firestore):
-   * - Goal + Streak + Username
-   * - Offline: kein Read, Screen bleibt stabil.
+   * ==========================================================================
+   * Profil-Daten laden (Firestore)
+   * ==========================================================================
+   * Lädt:
+   * - daily goal
+   * - streak
+   * - username
+   *
+   * Offline:
+   * - keine Reads, aber Screen bleibt funktionsfähig (Switches sind lokal).
    */
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -202,6 +281,7 @@ export default function Profil() {
 
     if (!isOnline) {
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+
       setLoading(false);
       showToast({
         type: "info",
@@ -227,6 +307,7 @@ export default function Profil() {
       setUsername(typeof uname === "string" && uname.trim().length > 0 ? uname.trim() : "User");
     } catch {
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+
       showToast({
         type: "error",
         title: "Laden fehlgeschlagen",
@@ -242,7 +323,14 @@ export default function Profil() {
   }, [load]);
 
   /**
-   * Daily Goal speichern (Firestore).
+   * ==========================================================================
+   * Daily Goal speichern (Firestore)
+   * ==========================================================================
+   * Validierung:
+   * - number
+   * - MIN_GOAL..MAX_GOAL
+   * Offline:
+   * - kein Write, UI wird zurückgesetzt
    */
   const onSaveGoal = useCallback(async () => {
     if (!uid) return;
@@ -253,6 +341,7 @@ export default function Profil() {
         title: "Keine Internetverbindung",
         message: "Das Ziel kann ohne Internet nicht gespeichert werden.",
       });
+
       setGoalInput(String(goal));
       setIsEditingGoal(false);
       Keyboard.dismiss();
@@ -266,6 +355,7 @@ export default function Profil() {
         title: "Ungültiges Ziel",
         message: `Bitte gib ein Ziel zwischen ${MIN_GOAL} und ${MAX_GOAL} ein.`,
       });
+
       setGoalInput(String(goal));
       setIsEditingGoal(false);
       Keyboard.dismiss();
@@ -296,12 +386,20 @@ export default function Profil() {
     } finally {
       if (isMountedRef.current) setSavingGoal(false);
     }
-  }, [uid, isOnline, goalInput, goal]);
+  }, [uid, isOnline, goalInput, goal, MAX_GOAL, MIN_GOAL]);
 
   /**
-   * Notifications Toggle:
-   * - Speichert Switch-Status lokal (damit Home ihn lesen kann)
-   * - Schedult/cancelt Reminder über src/services/notifications.ts
+   * ==========================================================================
+   * Notifications Toggle (Aktor: Benachrichtigungen)
+   * ==========================================================================
+   *
+   * Aktorik:
+   * - scheduleDailyReminder / cancelDailyReminder kapseln Plattformdetails
+   *   (Permission, Scheduling, Storage-Tracking).
+   *
+   * Lokal:
+   * - Switch-Status wird in AsyncStorage gespeichert, damit er nach App-Restart
+   *   sofort gilt.
    */
   const onToggleNotifications = useCallback(
     async (next: boolean) => {
@@ -310,14 +408,16 @@ export default function Profil() {
       try {
         setSavingNotifications(true);
 
-        // Optimistic UI + lokal speichern
+        // Optimistic UI: sofort togglen und speichern.
         setNotificationsEnabled(next);
         await AsyncStorage.setItem(STORAGE_SETTINGS.notificationsEnabled, String(next));
 
         if (next) {
+          // Scheduling kann fehlschlagen, wenn Notification-Permission fehlt.
           const res = await scheduleDailyReminder(AsyncStorage.getItem, AsyncStorage.setItem);
+
           if (!res.ok) {
-            // Revert
+            // Revert: UI und Storage zurücksetzen.
             setNotificationsEnabled(false);
             await AsyncStorage.setItem(STORAGE_SETTINGS.notificationsEnabled, "false");
 
@@ -326,6 +426,7 @@ export default function Profil() {
               title: "Benachrichtigungen deaktiviert",
               message: "Bitte erlaube Benachrichtigungen in den Systemeinstellungen.",
             });
+
             await openSystemSettings();
             return;
           }
@@ -339,7 +440,9 @@ export default function Profil() {
             )} Uhr.`,
           });
         } else {
+          // Cancel löscht Reminder (und ggf. Tracking Keys).
           await cancelDailyReminder(AsyncStorage.getItem, AsyncStorage.removeItem);
+
           showToast({
             type: "info",
             title: "Deaktiviert",
@@ -356,11 +459,18 @@ export default function Profil() {
         if (isMountedRef.current) setSavingNotifications(false);
       }
     },
-    [savingNotifications, openSystemSettings]
+    [openSystemSettings, savingNotifications]
   );
 
   /**
-   * GPS Toggle (lokal + permission request bei ON).
+   * ==========================================================================
+   * GPS Toggle (Sensor: GPS)
+   * ==========================================================================
+   *
+   * Sensorbezug:
+   * - Nur bei Aktivierung wird Permission geprüft.
+   * - Bei Ablehnung wird zurückgesetzt, damit Home später nicht versucht, GPS
+   *   zu starten.
    */
   const onToggleGps = useCallback(
     async (next: boolean) => {
@@ -377,9 +487,10 @@ export default function Profil() {
               title: "GPS nicht erlaubt",
               message: "Bitte erlaube Standortzugriff in den Systemeinstellungen.",
             });
+
             await openSystemSettings();
 
-            // Revert
+            // Revert: Home muss eindeutig "false" lesen können.
             setGpsEnabled(false);
             await AsyncStorage.setItem(STORAGE_SETTINGS.gpsEnabled, "false");
             return;
@@ -404,11 +515,17 @@ export default function Profil() {
         if (isMountedRef.current) setSavingGps(false);
       }
     },
-    [savingGps, ensureGpsPermission, openSystemSettings]
+    [ensureGpsPermission, openSystemSettings, savingGps]
   );
 
   /**
-   * Pedometer Toggle (lokal + permission request bei ON).
+   * ==========================================================================
+   * Pedometer Toggle (Sensor: Schrittzähler)
+   * ==========================================================================
+   *
+   * Sensorbezug:
+   * - Nur bei Aktivierung wird Verfügbarkeit/Permission geprüft.
+   * - Bei Ablehnung wird zurückgesetzt, damit Home das Feature nicht startet.
    */
   const onTogglePedometer = useCallback(
     async (next: boolean) => {
@@ -420,7 +537,7 @@ export default function Profil() {
         if (next) {
           const perm = await ensurePedometerPermission();
           if (!perm.ok) {
-            // Revert
+            // Revert: UI und Storage konsistent halten.
             setPedometerEnabled(false);
             await AsyncStorage.setItem(STORAGE_SETTINGS.pedometerEnabled, "false");
             return;
@@ -445,11 +562,13 @@ export default function Profil() {
         if (isMountedRef.current) setSavingPedometer(false);
       }
     },
-    [savingPedometer, ensurePedometerPermission]
+    [ensurePedometerPermission, savingPedometer]
   );
 
   /**
+   * ==========================================================================
    * Logout
+   * ==========================================================================
    */
   const onLogout = useCallback(() => {
     Alert.alert("Abmelden", "Möchtest du dich wirklich abmelden?", [
@@ -474,17 +593,22 @@ export default function Profil() {
   }, []);
 
   /**
-   * Helper für Impressum Links
+   * Öffnet externe Links (Mail/Telefon/URL).
    */
   const openLink = useCallback((url: string) => {
     Linking.openURL(url).catch(() => {});
   }, []);
 
+  /**
+   * ==========================================================================
+   * UI
+   * ==========================================================================
+   */
   return (
     <ScrollView style={styles.container} showsVerticalScrollIndicator={false}>
       <View style={styles.headerSpacer} />
 
-      {/* --- NEUER HEADER MIT LOGO --- */}
+      {/* Header */}
       <View style={styles.headerRow}>
         <LinearGradient
           colors={["#5b72ff", "#8b5cf6"]}
@@ -496,9 +620,8 @@ export default function Profil() {
         </LinearGradient>
         <Text style={styles.appTitle}>StepQuest</Text>
       </View>
-      {/* --------------------------- */}
 
-      {/* Profil Header Card */}
+      {/* Profil Card */}
       <LinearGradient colors={["#5b72ff", "#8b5cf6"]} style={styles.heroCard}>
         <View style={styles.profileInfo}>
           <View style={styles.avatarCircle}>
@@ -528,7 +651,7 @@ export default function Profil() {
         </View>
       </LinearGradient>
 
-      {/* Profileinstellungen (alles in einer Gruppe) */}
+      {/* Einstellungen */}
       <Text style={styles.sectionTitle}>Profileinstellungen</Text>
       <View style={styles.settingsGroup}>
         <Pressable style={styles.settingItem} onPress={() => router.push("/buddy" as any)}>
@@ -545,7 +668,6 @@ export default function Profil() {
             <Ionicons name="footsteps-outline" size={22} color="#475569" />
             <Text style={styles.settingLabel}>Schritt-Tracking</Text>
           </View>
-
           <Switch
             value={pedometerEnabled}
             onValueChange={(v) => onTogglePedometer(v).catch(() => {})}
@@ -560,7 +682,6 @@ export default function Profil() {
             <Ionicons name="navigate-outline" size={22} color="#475569" />
             <Text style={styles.settingLabel}>Strecken-Tracking (GPS)</Text>
           </View>
-
           <Switch
             value={gpsEnabled}
             onValueChange={(v) => onToggleGps(v).catch(() => {})}
@@ -604,7 +725,6 @@ export default function Profil() {
             <Ionicons name="notifications-outline" size={22} color="#475569" />
             <Text style={styles.settingLabel}>Benachrichtigungen</Text>
           </View>
-
           <Switch
             value={notificationsEnabled}
             onValueChange={(v) => onToggleNotifications(v).catch(() => {})}
@@ -613,7 +733,7 @@ export default function Profil() {
           />
         </View>
 
-        {/* Impressum & Rechtliches (jetzt in derselben Gruppe) */}
+        {/* Impressum */}
         <Pressable style={[styles.settingItem, styles.noBorder]} onPress={() => setShowImpressum(true)}>
           <View style={styles.settingIconText}>
             <Ionicons name="information-circle-outline" size={22} color="#475569" />
@@ -623,6 +743,7 @@ export default function Profil() {
         </Pressable>
       </View>
 
+      {/* Logout */}
       <Pressable style={styles.logoutButton} onPress={onLogout}>
         <Text style={styles.logoutButtonText}>Abmelden</Text>
       </Pressable>
@@ -661,7 +782,9 @@ export default function Profil() {
               </Text>
 
               <Text style={[styles.impSubTitle, { marginTop: 12 }]}>Vertreten durch:</Text>
-              <Text style={styles.impText}>Jonas Wilksch{"\n"}Paul Dinkheller</Text>
+              <Text style={styles.impText}>
+                Jonas Wilksch{"\n"}Paul Dinkheller
+              </Text>
             </View>
 
             <View style={styles.impSection}>
@@ -709,7 +832,7 @@ export default function Profil() {
               <Text style={styles.impText}>
                 • <Text style={{ fontWeight: "700" }}>Login:</Text> Wir nutzen Firebase Auth (E-Mail/User-ID).{"\n"}•{" "}
                 <Text style={{ fontWeight: "700" }}>Schritte:</Text> Werden zur Spielberechnung gespeichert (Firestore).
-                {"\n"}• <Text style={{ fontWeight: "700" }}>Standort (GPS):</Text> Wird NUR während eines aktiv gestarteten
+                {"\n"}• <Text style={{ fontWeight: "700" }}>Standort (GPS):</Text> Wird nur während eines aktiv gestarteten
                 Trainings genutzt, um die Distanz zu messen. Es werden keine dauerhaften Bewegungsprofile erstellt.
               </Text>
             </View>
@@ -725,36 +848,35 @@ export default function Profil() {
   );
 }
 
+/**
+ * ============================================================================
+ * Styles
+ * ============================================================================
+ */
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
-  
+
   headerSpacer: { height: 60 },
-  
-  // --- HEADER STYLES ---
-  headerRow: { 
-    flexDirection: 'row', 
-    alignItems: 'center', 
-    marginLeft: 22, 
-    marginBottom: 20 
+
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginLeft: 22,
+    marginBottom: 20,
   },
   logoContainer: {
     width: 38,
     height: 38,
     borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
     marginRight: 12,
     shadowColor: "#5b72ff",
     shadowOpacity: 0.3,
     shadowRadius: 5,
-    elevation: 4
+    elevation: 4,
   },
-  appTitle: { 
-    fontSize: 28, 
-    fontWeight: "900", 
-    color: "#1e293b" 
-  },
-  // ---------------------
+  appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b" },
 
   heroCard: {
     marginHorizontal: 20,
@@ -850,7 +972,6 @@ const styles = StyleSheet.create({
   },
   logoutButtonText: { color: "#ef4444", fontWeight: "800", fontSize: 15 },
 
-  // Modal
   modalContainer: { flex: 1, backgroundColor: "#fcfcfc" },
   modalHeader: {
     padding: 20,

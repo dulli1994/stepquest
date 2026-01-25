@@ -6,15 +6,32 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
-  runTransaction,
+  where,
 } from "firebase/firestore";
 import { db } from "./firebase";
 
 /**
+ * ============================================================================
+ * DB Service (Firestore)
+ * ============================================================================
+ * Diese Datei ist die zentrale Stelle für alle Firestore-Zugriffe:
+ * - User-Profil und Einstellungen (dailyGoal, username, avatar)
+ * - Tageswerte (dailySteps/{YYYY-MM-DD})
+ * - Highscore / Rangliste (scores/{uid})
+ *
+ * Wichtiges Ziel:
+ * - Die App soll auch bei schlechten Netzbedingungen stabil bleiben.
+ *   Viele Reads geben im Fehlerfall Default-Werte zurück statt zu crashen. (fehlertolerant)
+ */
+
+/**
  * User-Dokument (users/{uid}) in Firestore.
- * Felder sind so gestaltet, dass ältere User (ohne username) weiterhin kompatibel bleiben.
+ *
+ * Felder sind so gestaltet, dass ältere Nutzer (z. B. ohne username) weiter funktionieren.
+ * (rückwärts-kompatibel / backward compatible)
  */
 export type UserDoc = {
   dailyGoal: number;
@@ -41,13 +58,16 @@ export type ScoreDoc = {
 };
 
 /**
- * Default-Wert, falls im UserDoc nichts steht.
+ * Default-Schrittziel, wenn im User-Dokument nichts gespeichert ist.
  */
 export const DEFAULT_DAILY_GOAL = 8000;
 
 /**
- * Hilfsfunktion für den Datums-Key (YYYY-MM-DD).
- * Bewusst lokale Zeit (nicht UTC), damit Tageswechsel mit dem Gerät übereinstimmt.
+ * Baut einen Datums-Key als "YYYY-MM-DD".
+ *
+ * Wir nutzen bewusst lokale Zeit (nicht UTC):
+ * - Der Tageswechsel soll sich nach der Uhr des Geräts richten. (lokale Zeit)
+ * - Sonst würden Nutzer z. B. nachts "falsche" Tage sehen. (UTC-Versatz)
  */
 export function getDayKey(d: Date) {
   const y = d.getFullYear();
@@ -57,8 +77,11 @@ export function getDayKey(d: Date) {
 }
 
 /**
- * Wandelt technische Firestore-Fehler in benutzerfreundliche Meldungen um.
- * Ziel: Keine internen Codes/Details in der UI anzeigen.
+ * Macht aus technischen Firestore-Fehlern verständliche Meldungen.
+ *
+ * Idee:
+ * - UI soll keine internen Codes oder Detail-Infos sehen.
+ * - UI bekommt immer { title, message }. (einheitliches Fehlerformat)
  */
 function mapDbErrorToMessage(err: unknown): { title: string; message: string } {
   const fallback = {
@@ -72,7 +95,7 @@ function mapDbErrorToMessage(err: unknown): { title: string; message: string } {
   const code = typeof anyErr.code === "string" ? anyErr.code : "";
   const msg = typeof anyErr.message === "string" ? anyErr.message : "";
 
-  // Häufig: Offline / Netzwerk
+  // Häufig: Offline / Netzwerk (Firestore kann dann "unavailable" liefern).
   if (code === "unavailable" || code === "deadline-exceeded" || msg.toLowerCase().includes("network")) {
     return {
       title: "Keine Internetverbindung",
@@ -80,7 +103,7 @@ function mapDbErrorToMessage(err: unknown): { title: string; message: string } {
     };
   }
 
-  // Berechtigungen / Rules
+  // Firestore Rules verhindern Zugriff. (Zugriffsregeln / permission denied)
   if (code === "permission-denied") {
     return {
       title: "Keine Berechtigung",
@@ -88,13 +111,19 @@ function mapDbErrorToMessage(err: unknown): { title: string; message: string } {
     };
   }
 
-  // Sonst: generisch
   return fallback;
 }
 
 /**
- * Sicherstellt, dass users/{uid} existiert.
- * Wichtig: create-only, damit bestehende Felder nicht überschrieben werden.
+ * Stellt sicher, dass users/{uid} existiert.
+ *
+ * Wichtig:
+ * - Wir erstellen nur, wenn das Dokument fehlt.
+ * - Bestehende Daten werden nicht überschrieben. (nur anlegen / create-only)
+ *
+ * Umsetzung:
+ * - Eine Transaktion sorgt dafür, dass zwei Geräte nicht gleichzeitig doppelt anlegen.
+ *   (sicherer Gleichzeitigkeitsschutz / transaction)
  */
 export async function ensureUserDoc(uid: string) {
   const ref = doc(db, "users", uid);
@@ -119,8 +148,11 @@ export async function ensureUserDoc(uid: string) {
 }
 
 /**
- * Sicherstellt, dass scores/{uid} existiert.
- * Wichtig: create-only, damit bestehende Felder nicht überschrieben werden.
+ * Stellt sicher, dass scores/{uid} existiert (Highscore-Dokument).
+ *
+ * Auch hier:
+ * - Nur erstellen, wenn fehlend. (create-only)
+ * - Transaktion schützt vor Doppel-Anlage bei gleichzeitigen Aufrufen. (transaction)
  */
 export async function ensureScoreDoc(uid: string) {
   const ref = doc(db, "scores", uid);
@@ -143,6 +175,9 @@ export async function ensureScoreDoc(uid: string) {
 
 /**
  * Stellt User- und Score-Dokument parallel sicher.
+ *
+ * Parallel heißt:
+ * - beide laufen gleichzeitig, das spart Zeit. (parallel)
  */
 export async function ensureUserAndScore(uid: string) {
   try {
@@ -153,9 +188,9 @@ export async function ensureUserAndScore(uid: string) {
 }
 
 /**
- * Username normalisieren:
- * - display: sichtbare Form
- * - lower: eindeutiger Key für usernames/{usernameLower}
+ * Username "sauber machen":
+ * - display: so soll der Name in der UI aussehen (trim)
+ * - lower: gleiche Zeichen, nur kleingeschrieben für eindeutige Suche/Index. (normalisieren / normalize)
  */
 function normalizeUsername(raw: string) {
   const display = raw.trim();
@@ -165,9 +200,15 @@ function normalizeUsername(raw: string) {
 
 /**
  * Reserviert einen Username eindeutig in usernames/{usernameLower}
- * und schreibt ihn zusätzlich nach users/{uid}.
+ * und speichert ihn auch im User-Dokument users/{uid}.
  *
- * Die Transaktion verhindert Race Conditions bei gleichzeitigen Registrierungen.
+ * Warum zwei Stellen?
+ * - users/{uid}: schnell für Profil anzeigen
+ * - usernames/{lower}: verhindert doppelte Namen, weil "lower" eindeutig ist (Registry)
+ *
+ * Transaktion:
+ * - Alles wird in einem sicheren Block gemacht, damit zwei Nutzer nicht gleichzeitig
+ *   denselben Namen bekommen. (gleichzeitige Zugriffe absichern / transaction)
  */
 export async function setUsername(uid: string, username: string) {
   try {
@@ -182,7 +223,7 @@ export async function setUsername(uid: string, username: string) {
     await runTransaction(db, async (tx) => {
       const [nameSnap, userSnap] = await Promise.all([tx.get(nameRef), tx.get(userRef)]);
 
-      // UserDoc sicherstellen, falls direkt nach register() noch nicht angelegt.
+      // UserDoc anlegen, falls er nach register() noch nicht existiert. (absichern / ensure)
       if (!userSnap.exists()) {
         tx.set(
           userRef,
@@ -198,7 +239,7 @@ export async function setUsername(uid: string, username: string) {
         );
       }
 
-      // Name schon vergeben?
+      // Prüfen, ob der Name schon von jemand anderem belegt ist. (Verfügbarkeit prüfen)
       if (nameSnap.exists()) {
         const existing = nameSnap.data() as any;
         if (existing?.uid && existing.uid !== uid) {
@@ -206,7 +247,11 @@ export async function setUsername(uid: string, username: string) {
         }
       }
 
-      // Registry setzen/halten
+      /**
+       * Registry-Doc setzen:
+       * - merge: true heißt: wir ergänzen/aktualisieren Felder, ohne alles zu überschreiben. (zusammenführen / merge)
+       * - createdAt bleibt erhalten, wenn das Doc schon existiert.
+       */
       tx.set(
         nameRef,
         {
@@ -214,14 +259,12 @@ export async function setUsername(uid: string, username: string) {
           username: display,
           usernameLower: lower,
           updatedAt: serverTimestamp(),
-          createdAt: nameSnap.exists()
-            ? (nameSnap.data() as any)?.createdAt ?? serverTimestamp()
-            : serverTimestamp(),
+          createdAt: nameSnap.exists() ? (nameSnap.data() as any)?.createdAt ?? serverTimestamp() : serverTimestamp(),
         },
         { merge: true }
       );
 
-      // Im User-Dokument speichern
+      // Username im User-Dokument speichern, ebenfalls ohne andere Felder zu löschen. (merge)
       tx.set(
         userRef,
         {
@@ -233,7 +276,7 @@ export async function setUsername(uid: string, username: string) {
       );
     });
   } catch (e) {
-    // Eigene Validierungsfehler (Error) sollen als "Fehlt/ungültig" lesbar bleiben.
+    // Eigene Validierungsfehler sollen als verständliche UI-Fehler erscheinen. (Validierung / validation)
     if (e instanceof Error) {
       throw { title: "Ungültige Eingabe", message: e.message };
     }
@@ -243,7 +286,10 @@ export async function setUsername(uid: string, username: string) {
 
 /**
  * Daily Goal lesen.
- * Bei Offline/Fehlern: Default zurückgeben (App soll nicht abstürzen).
+ *
+ * Fehlerverhalten:
+ * - Wenn offline oder Firestore nicht erreichbar ist, geben wir einen Default zurück.
+ * - Dadurch bleibt die UI nutzbar, nur die Daten sind ggf. nicht aktuell. (fehlertolerant)
  */
 export async function getDailyGoal(uid: string): Promise<number> {
   try {
@@ -258,10 +304,12 @@ export async function getDailyGoal(uid: string): Promise<number> {
 
 /**
  * Hilfsfunktion:
- * Aktualisiert today's dailySteps.goal + goalReached anhand gespeicherter steps.
- * Wird genutzt, wenn das Goal geändert wird.
+ * Wenn das Ziel geändert wird, prüfen wir sofort den heutigen Eintrag in dailySteps
+ * und setzen goalReached neu.
  *
- * Hinweis: Dieser Call darf offline fehlschlagen, ohne die App zu crashen.
+ * Hinweis:
+ * - Wenn dieses Update offline fehlschlägt, ist das nicht kritisch:
+ *   Der korrekte Zustand wird beim nächsten Sync wieder hergestellt. (Best effort)
  */
 async function syncTodayGoalFromStoredSteps(uid: string, goal: number) {
   const dayKey = getDayKey(new Date());
@@ -285,7 +333,9 @@ async function syncTodayGoalFromStoredSteps(uid: string, goal: number) {
 }
 
 /**
- * Daily Goal setzen (users/{uid}.dailyGoal) + heute sofort "goalReached" neu berechnen.
+ * Daily Goal setzen:
+ * - users/{uid}.dailyGoal speichern
+ * - heutiges dailySteps-Dokument neu bewerten (goalReached) (Neuberechnung)
  */
 export async function setDailyGoal(uid: string, goal: number) {
   try {
@@ -301,8 +351,11 @@ export async function setDailyGoal(uid: string, goal: number) {
 }
 
 /**
- * Upsert: Tageswert in Unter-Collection speichern.
- * Bestehender Export bleibt für Backwards-Compatibility.
+ * Tageswerte speichern (dailySteps/{YYYY-MM-DD}):
+ * - Wenn Dokument noch nicht existiert, wird es angelegt.
+ * - Wenn es existiert, werden Felder ergänzt/aktualisiert.
+ *
+ * Das nennt man "anlegen oder aktualisieren". (upsert)
  */
 export async function upsertDailySteps(uid: string, steps: number, goal: number) {
   try {
@@ -326,7 +379,11 @@ export async function upsertDailySteps(uid: string, steps: number, goal: number)
 }
 
 /**
- * Upsert + erkennt "goalJustReached" atomar (Race-Condition-safe).
+ * Tageswerte speichern + erkennen, ob das Tagesziel gerade erst erreicht wurde.
+ *
+ * Warum Transaktion?
+ * - Wir wollen sicher lesen, ob goalReached vorher false war,
+ *   und danach in einem Schritt schreiben. (atomar / atomic)
  *
  * Rückgabe:
  * - goalReached: aktueller Zustand
@@ -366,8 +423,12 @@ export async function upsertDailyStepsAndDetectGoal(uid: string, steps: number, 
 }
 
 /**
- * Highscore atomar updaten (Race-Condition-safe).
- * Nutzt eine Transaction und schreibt nur, wenn steps > best.
+ * Highscore nur dann erhöhen, wenn der neue Wert besser ist.
+ *
+ * Wir nutzen eine Transaktion:
+ * - Erst den aktuellen Bestwert lesen
+ * - Nur updaten, wenn steps > best
+ * - Das passiert als ein sicherer, zusammenhängender Vorgang (atomar)
  */
 export async function updateHighscoreIfBetter(uid: string, steps: number) {
   const ref = doc(db, "scores", uid);
@@ -388,6 +449,7 @@ export async function updateHighscoreIfBetter(uid: string, steps: number) {
           updatedAt: serverTimestamp(),
         });
       } else {
+        // Hinweis: tx.update geht nur, wenn das Doc existiert.
         tx.update(ref, {
           bestDailySteps: steps,
           updatedAt: serverTimestamp(),
@@ -403,10 +465,12 @@ export async function updateHighscoreIfBetter(uid: string, steps: number) {
 
 /**
  * Holt die Schritte der letzten 7 Tage für die Wochenübersicht.
- * Rückgabe: Array mit 7 Werten, ältester -> neuester (heute ganz rechts).
  *
- * Offline-Anforderung:
- * - Fehler werden abgefangen und führen zu 0-Werten statt Crash.
+ * Rückgabe:
+ * - Array mit 7 Werten, ältester -> neuester (heute ganz rechts)
+ *
+ * Fehlerverhalten:
+ * - Bei Offline/Fehler gibt es ein Array aus Nullen, damit die UI nicht abstürzt. (Fallback)
  */
 export async function getWeeklySteps(uid: string): Promise<number[]> {
   try {
@@ -422,6 +486,7 @@ export async function getWeeklySteps(uid: string): Promise<number[]> {
       }
     });
 
+    // Wir bauen die letzten 7 Tage in richtiger Reihenfolge (alt -> neu).
     const chartData: number[] = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
@@ -437,8 +502,11 @@ export async function getWeeklySteps(uid: string): Promise<number[]> {
 }
 
 /**
- * Streak: zählt rückwärts ab heute, wie viele Tage in Folge goalReached=true sind.
- * Offline-Anforderung: Fehler -> 0 statt Crash.
+ * Streak (Serie):
+ * Zählt ab heute rückwärts, wie viele Tage hintereinander goalReached=true waren.
+ *
+ * Fehlerverhalten:
+ * - Bei Problemen geben wir 0 zurück, damit die UI stabil bleibt. (Fallback)
  */
 export async function getCurrentStreak(uid: string, _unusedGoal?: number): Promise<number> {
   try {
@@ -455,6 +523,8 @@ export async function getCurrentStreak(uid: string, _unusedGoal?: number): Promi
     });
 
     let streak = 0;
+
+    // Tag für Tag zurückgehen und abbrechen, sobald goalReached nicht mehr true ist. (abbrechen / break)
     for (let i = 0; i < 60; i++) {
       const d = new Date();
       d.setDate(d.getDate() - i);
@@ -473,7 +543,9 @@ export async function getCurrentStreak(uid: string, _unusedGoal?: number): Promi
 
 /**
  * Bestwert des Users aus scores/{uid} lesen.
- * Offline-Anforderung: Fehler -> 0 statt Crash.
+ *
+ * Fehlerverhalten:
+ * - Bei Offline/Fehler -> 0. (Fallback)
  */
 export async function getMyBest(uid: string) {
   try {
@@ -487,7 +559,9 @@ export async function getMyBest(uid: string) {
 
 /**
  * User-Dokument aus users/{uid} lesen.
- * Offline-Anforderung: Fehler -> null statt Crash.
+ *
+ * Fehlerverhalten:
+ * - Bei Offline/Fehler -> null. (Fallback)
  */
 export async function getUser(uid: string) {
   try {
@@ -500,13 +574,16 @@ export async function getUser(uid: string) {
 }
 
 /**
- * Leaderboard laden (scores).
- * Offline-Anforderung: Fehler -> leere Liste statt Crash.
+ * Leaderboard laden (scores Collection).
+ *
+ * Fehlerverhalten:
+ * - Bei Offline/Fehler -> leere Liste. (Fallback)
  */
 export async function getLeaderboard(topN = 20) {
   try {
     const q = query(collection(db, "scores"), orderBy("bestDailySteps", "desc"), limit(topN));
     const snap = await getDocs(q);
+
     return snap.docs.map((d) => ({
       uid: d.id,
       ...(d.data() as { bestDailySteps?: number }),

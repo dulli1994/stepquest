@@ -1,18 +1,35 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+
 import { Ionicons } from "@expo/vector-icons";
 import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from "expo-linear-gradient";
 import { router, useLocalSearchParams } from "expo-router";
 import { doc, getDoc } from "firebase/firestore";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { useToast } from "../../../src/components/ToastProvider";
 import { getMyBest, getUser } from "../../../src/services/db";
 import { auth, db } from "../../../src/services/firebase";
 
 /**
- * Konfiguration: Belohnungen (lesbare Namen) pro Achievement-Teilstring.
- * (Gleich wie in Erfolge.tsx)
+ * ============================================================================
+ * Detail-Ansicht (Detail View) für einen Erfolg
+ * ============================================================================
+ * Diese Datei ist die "Detail View": sie zeigt die Details zu genau einem Erfolg.
+ *
+ * Wichtig für euer Master-Detail-Pattern (Master-Detail):
+ * - Die Liste (Master) übergibt ein Datenpaket im Router-Param "data".
+ * - Die Detailseite nutzt dieses Paket sofort für die Anzeige und lädt danach
+ *   im Hintergrund die "echten" Firestore-Daten nach, wenn Internet da ist.
+ *
+ * Vorteil:
+ * - Der Screen ist schnell sichtbar und wirkt "snappy" (reaktiv), auch wenn das Netz langsam ist.
+ * - Offline kann die Detailseite trotzdem sinnvolle Infos zeigen. (Offline-Fallback)
+ */
+
+/**
+ * Belohnungen pro Teilstring der Achievement-ID (gleiche Map wie in index.tsx).
+ * Dient nur für UI-Texte und ist nicht sicherheitskritisch. (UI-Zuordnung)
  */
 const UNLOCK_REWARDS: Record<string, string> = {
   spaziergang: "Kopfbedeckung: Blaue Cap",
@@ -30,6 +47,10 @@ type Achievement = {
   order?: number;
 };
 
+/**
+ * Das Datenpaket, das von der Master-Liste (index.tsx) an diese Detailseite übergeben wird.
+ * Alles ist optional, weil der Param fehlen oder beschädigt sein kann.
+ */
 type Payload = {
   id: string;
   title?: string;
@@ -42,56 +63,109 @@ type Payload = {
   rewardName?: string | null;
 };
 
+/**
+ * Begrenzung auf 0..1 für Fortschrittsbalken.
+ */
 function clamp01(n: number) {
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(1, n));
 }
+
+/**
+ * Zahlen sauber für die UI formatieren.
+ */
 function formatInt(n: number) {
   return Math.max(0, Math.floor(Number.isFinite(n) ? n : 0)).toLocaleString("de-DE");
 }
+
+/**
+ * Grobe Icon-Zuordnung anhand der ID (für die UI).
+ * Wenn nichts passt, nehmen wir ein neutrales Icon. (Fallback)
+ */
 function getIconNameForAchievement(id: string): keyof typeof Ionicons.glyphMap {
   const key = (id || "").toLowerCase();
+
   if (key.includes("erste") || key.includes("first")) return "walk-outline";
   if (key.includes("meister") || key.includes("10k")) return "trophy-outline";
   if (key.includes("woche") || key.includes("streak")) return "calendar-outline";
   if (key.includes("blitz") || key.includes("speed")) return "flash-outline";
   if (key.includes("stern") || key.includes("rank")) return "star-outline";
+
   return "medal-outline";
 }
+
+/**
+ * Reward-Text suchen, falls die ID einen bekannten Teilstring enthält.
+ */
 function getRewardName(id: string): string | null {
   const lowerId = (id || "").toLowerCase();
   const foundKey = Object.keys(UNLOCK_REWARDS).find((k) => lowerId.includes(k));
   return foundKey ? UNLOCK_REWARDS[foundKey] : null;
 }
 
+/**
+ * ============================================================================
+ * Screen: Erfolg Detail (Detail View)
+ * ============================================================================
+ */
 export default function ErfolgDetail() {
   const { showToast } = useToast();
-  const params = useLocalSearchParams<{ id?: string; data?: string }>();
 
+  /**
+   * Router-Params:
+   * - id: Pflicht, bestimmt welchen Erfolg wir anzeigen
+   * - data: optionales JSON aus der Master-Ansicht (für sofortige Anzeige)
+   */
+  const params = useLocalSearchParams<{ id?: string; data?: string }>();
   const id = String(params.id ?? "");
 
   const [isOnline, setIsOnline] = useState(true);
   const [loading, setLoading] = useState(true);
 
+  /**
+   * Detaildaten:
+   * - achievement: Definition des Erfolgs
+   * - myBest: persönlicher Bestwert
+   * - unlockedSet: Menge der freigeschalteten IDs
+   */
   const [achievement, setAchievement] = useState<Achievement | null>(null);
   const [myBest, setMyBest] = useState<number>(0);
   const [unlockedSet, setUnlockedSet] = useState<Set<string>>(new Set());
 
+  /**
+   * Guards:
+   * - isMountedRef verhindert setState nach Screen-Wechsel (Unmount Guard)
+   * - loadSeqRef verhindert, dass alte Requests neuere Daten überschreiben (Race Condition)
+   */
   const isMountedRef = useRef(true);
   const loadSeqRef = useRef(0);
 
-  // payload aus Master (damit Detail auch offline sofort was zeigen kann)
+  /**
+   * Datenpaket aus der Master-Ansicht:
+   * Wir holen "data" aus der URL, dekodieren es und parsen JSON.
+   *
+   * Dabei wandeln wir den Text wieder zurück in ein Objekt. (Deserialisierung)
+   * Falls etwas kaputt ist, ist payload einfach null. (Fail-Safe)
+   */
   const payload: Payload | null = useMemo(() => {
     try {
       if (!params.data) return null;
+
+      // URL-encoding wird hier rückgängig gemacht. (Decoding)
       const decoded = decodeURIComponent(String(params.data));
+
+      // JSON-Text wird wieder in ein Objekt umgewandelt. (Deserialisierung)
       const obj = JSON.parse(decoded);
+
       return obj && typeof obj === "object" ? (obj as Payload) : null;
     } catch {
       return null;
     }
   }, [params.data]);
 
+  /**
+   * Netzwerkstatus beobachten, damit wir offline korrekt reagieren können.
+   */
   useEffect(() => {
     isMountedRef.current = true;
 
@@ -115,15 +189,33 @@ export default function ErfolgDetail() {
     };
   }, []);
 
+  /**
+   * Detaildaten laden:
+   *
+   * Ablauf (Master-Detail):
+   * 1) Sofort aus payload initial befüllen, damit UI direkt Inhalte zeigt. (Sofortanzeige)
+   * 2) Wenn Internet vorhanden ist, Firestore-Docs nachladen und die Daten "final" setzen. (Nachladen)
+   *
+   * Wichtig:
+   * - payload ist nur ein "Vorschlag" aus der Liste.
+   * - Firestore ist die Quelle der Wahrheit und überschreibt das bei Erfolg. (Single Source of Truth)
+   */
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     const uid = auth.currentUser?.uid;
 
-    // Sofort UI füllen, falls payload da ist:
+    const isStillValid = () => isMountedRef.current && loadSeqRef.current === seq;
+
+    /**
+     * 1) Sofortdaten setzen:
+     * Wenn wir bereits Titel/Steps aus dem Master haben, zeigen wir die sofort an.
+     * Das fühlt sich schneller an, weil kein Lade-Screen nötig ist. (Sofortanzeige)
+     */
     if (payload?.title || payload?.stepsRequired) {
       setAchievement((prev) => {
-        // Wenn schon echte Daten da sind, nicht überschreiben
+        // Wenn schon echte Daten vorhanden sind, überschreiben wir nicht. (Nicht überschreiben)
         if (prev) return prev;
+
         return {
           id,
           title: payload.title ?? "Achievement",
@@ -132,16 +224,26 @@ export default function ErfolgDetail() {
         };
       });
 
+      // Bestwert und Unlock-Status können wir ebenfalls vorab anzeigen.
       if (typeof payload.myBest === "number") setMyBest(payload.myBest);
       if (payload.isUnlocked === true) setUnlockedSet(new Set([id]));
     }
 
-    // Wenn offline: nur payload anzeigen
+    /**
+     * Offline-Fall:
+     * Wenn wir kein Internet haben, bleiben wir bei payload / bisherigen Daten
+     * und beenden das Laden hier. (Offline-Fallback)
+     */
     if (!isOnline) {
       setLoading(false);
       return;
     }
 
+    /**
+     * Ohne Login können wir Userdaten nicht laden.
+     * Die Achievement-Definition könnte man theoretisch noch laden, aber euer Flow
+     * scheint Login vorauszusetzen, darum abbrechen und Info zeigen.
+     */
     if (!uid) {
       setLoading(false);
       showToast({ type: "info", title: "Nicht eingeloggt", message: "Bitte logge dich ein." });
@@ -151,12 +253,17 @@ export default function ErfolgDetail() {
     try {
       setLoading(true);
 
-      // Achievement doc
+      /**
+       * 2) Achievement-Definition aus Firestore laden:
+       * Wir lesen genau das Dokument, dessen ID im Router steht.
+       * Das ist die "Quelle der Wahrheit" für Titel, stepsRequired, unlockItemIds. (Single Source of Truth)
+       */
       const snap = await getDoc(doc(db, "achievements", id));
-      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      if (!isStillValid()) return;
 
       if (snap.exists()) {
         const data = snap.data() as any;
+
         setAchievement({
           id: snap.id,
           title: String(data.title ?? "Achievement"),
@@ -166,9 +273,13 @@ export default function ErfolgDetail() {
         });
       }
 
-      // User unlocked + best
+      /**
+       * Userdaten laden:
+       * - unlockedAchievementIds -> Set bauen, damit unlockedSet.has(...) schnell ist. (Set Lookup)
+       * - myBest -> Fortschritt berechnen
+       */
       const user = await getUser(uid);
-      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      if (!isStillValid()) return;
 
       const unlockedIds = Array.isArray((user as any)?.unlockedAchievementIds)
         ? ((user as any).unlockedAchievementIds as string[])
@@ -176,17 +287,18 @@ export default function ErfolgDetail() {
       setUnlockedSet(new Set<string>(unlockedIds));
 
       const best = await getMyBest(uid);
-      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      if (!isStillValid()) return;
       setMyBest(best);
     } catch {
-      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      if (!isStillValid()) return;
+
       showToast({
         type: "error",
         title: "Laden fehlgeschlagen",
         message: "Detaildaten konnten nicht geladen werden.",
       });
     } finally {
-      if (isMountedRef.current && loadSeqRef.current === seq) setLoading(false);
+      if (isStillValid()) setLoading(false);
     }
   }, [id, isOnline, payload, showToast]);
 
@@ -194,23 +306,34 @@ export default function ErfolgDetail() {
     load().catch(() => {});
   }, [load]);
 
+  /**
+   * Abgeleitete Werte für die UI:
+   * Wir rechnen alles einmal zentral aus, statt im JSX überall Logik zu haben. (View Model)
+   */
   const computed = useMemo(() => {
     const a = achievement;
     if (!a) return null;
 
     const needed = Math.max(1, Number(a.stepsRequired) || 0);
     const isUnlocked = unlockedSet.has(a.id) || myBest >= needed;
+
     const pct = isUnlocked ? 1 : clamp01(myBest / needed);
     const remaining = Math.max(0, needed - myBest);
+
     const rewardName = getRewardName(a.id);
     const iconName = getIconNameForAchievement(a.id);
 
+    // IDs säubern und für die Anzeige begrenzen, damit die UI nicht zu lang wird. (Sanitizing)
     const ids = (a.unlockItemIds ?? []).filter((x) => typeof x === "string" && x.trim().length > 0);
     const shown = ids.slice(0, 6);
 
     return { needed, isUnlocked, pct, remaining, rewardName, iconName, ids, shown };
   }, [achievement, unlockedSet, myBest]);
 
+  /**
+   * Solange noch kein Achievement vorhanden ist und wir wirklich am Laden sind,
+   * zeigen wir einen Loader.
+   */
   if (!achievement && loading) {
     return (
       <View style={styles.center}>
@@ -220,10 +343,14 @@ export default function ErfolgDetail() {
     );
   }
 
+  /**
+   * Falls wir auch nach dem Laden keine Daten haben, zeigen wir eine stabile Fehler-UI.
+   */
   if (!achievement) {
     return (
       <View style={styles.screen}>
         <View style={styles.headerSpacer} />
+
         <Pressable onPress={() => router.back()} style={styles.backRow}>
           <Ionicons name="chevron-back" size={22} color="#0f172a" />
           <Text style={styles.backText}>Zurück</Text>
@@ -247,7 +374,11 @@ export default function ErfolgDetail() {
   const shown = computed?.shown ?? [];
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={{ paddingBottom: 30 }}
+      showsVerticalScrollIndicator={false}
+    >
       <View style={styles.headerSpacer} />
 
       <Pressable onPress={() => router.back()} style={styles.backRow}>
@@ -255,11 +386,17 @@ export default function ErfolgDetail() {
         <Text style={styles.backText}>Zurück</Text>
       </Pressable>
 
-      <LinearGradient colors={["#FDC700", "#FF6900"]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.hero}>
+      <LinearGradient
+        colors={["#FDC700", "#FF6900"]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={styles.hero}
+      >
         <View style={styles.heroTop}>
           <View style={styles.heroIcon}>
             <Ionicons name={iconName as any} size={18} color="white" />
           </View>
+
           <View style={{ flex: 1 }}>
             <Text style={styles.heroTitle} numberOfLines={2}>
               {achievement.title}
@@ -278,7 +415,7 @@ export default function ErfolgDetail() {
 
         <View style={styles.heroStatusRow}>
           <Text style={styles.heroStatus}>
-            {isUnlocked ? "Freigeschaltet ✅" : `Noch ${formatInt(remaining)} Schritte`}
+            {isUnlocked ? "Freigeschaltet" : `Noch ${formatInt(remaining)} Schritte`}
           </Text>
           <Text style={styles.heroStatusSmall}>
             Best: {formatInt(myBest)} / Ziel: {formatInt(needed)}
@@ -318,7 +455,7 @@ export default function ErfolgDetail() {
 
         {!isOnline ? (
           <Text style={[styles.textMuted, { marginTop: 12 }]}>
-            Offline: Detaildaten werden ggf. nur aus der Liste angezeigt.
+            Offline: Es werden eventuell nur die Daten angezeigt, die aus der Liste mitgegeben wurden.
           </Text>
         ) : null}
       </View>

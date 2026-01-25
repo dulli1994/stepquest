@@ -1,3 +1,19 @@
+/**
+ * ============================================================================
+ * Background Step Sync (Schritte im Hintergrund aktualisieren)
+ * ============================================================================
+ * Aufgaben:
+ * - Schritte auch dann aktualisieren, wenn die App nicht offen ist (Background Task)
+ * - Tageswerte in Firestore schreiben (dailySteps) und dabei "Ziel erreicht" berechnen
+ * - Highscore aktualisieren und neue Erfolge freischalten
+ * - Firestore-Schreibvorgänge bewusst reduzieren (Drosselung), um Akku/Netzwerk zu sparen
+ *
+ * Wichtige Idee:
+ * - Im Hintergrund gibt es keine UI → keine Toasts/Sounds/Haptik
+ * - Wir schreiben nur den Zustand (Daten), damit die UI beim nächsten Öffnen stimmt
+ * ============================================================================
+ */
+
 import * as TaskManager from "expo-task-manager";
 import * as BackgroundTask from "expo-background-task";
 import { Pedometer } from "expo-sensors";
@@ -11,58 +27,59 @@ import { readTodayStepsFromHealthConnect } from "../services/healthConnect";
 
 /**
  * Eindeutiger Task-Name.
- * Dieser Name muss stabil bleiben, da er für Registrierung und Ausführung verwendet wird.
+ * Muss stabil bleiben, weil das System diesen Namen nutzt, um den Task wiederzufinden. (Identifier)
  */
 const TASK_NAME = "stepquest-background-steps-sync";
 
 /**
  * Storage-Keys müssen zu Home.tsx passen.
- * Diese Werte bilden den lokalen "Heute-Stand" ab.
+ * Hier speichern wir lokal den "Heute-Stand", damit wir auch ohne Internet etwas haben. (lokaler Speicher / Cache)
  */
 const STORAGE_DAY_KEY = "stepquest.today.dayKey";
 const STORAGE_STEPS_KEY = "stepquest.today.steps";
 
 /**
- * Optionaler Cache für das Daily Goal (aus Home.tsx).
- * Damit kann der Background Task dailySteps sinnvoll schreiben, ohne jedes Mal Firestore zu lesen.
+ * Optional: Daily-Goal im lokalen Speicher merken.
+ * So muss der Background-Task nicht jedes Mal im Backend nachfragen (das spart Akku/Netzwerk). (Cache)
  */
 const STORAGE_GOAL_KEY = "stepquest.today.cachedGoal";
 
 /**
- * Drosselungs-Keys für den Background-Sync.
- * Damit reduzieren wir Firestore Writes im Hintergrund.
+ * Keys, um Background-Sync zu bremsen:
+ * Wir merken uns, wann wir zuletzt geschrieben haben und bei wie vielen Schritten. (Drosselung)
  */
 const STORAGE_BG_LAST_SYNC_AT = "stepquest.bg.lastSyncAtMs";
 const STORAGE_BG_LAST_SYNC_STEPS = "stepquest.bg.lastSyncSteps";
 const STORAGE_BG_LAST_SYNC_DAY_KEY = "stepquest.bg.lastSyncDayKey";
 
 /**
- * Drosselung:
- * - mindestens alle X ms oder
- * - bei X Steps Differenz oder
- * - bei Tageswechsel (immer mindestens einmal pro Tag)
+ * Regeln für die Drosselung:
+ * - spätestens alle X Minuten einmal schreiben
+ * - oder wenn sich die Schritte deutlich geändert haben
+ * - oder bei Tageswechsel (dann immer mindestens einmal)
  *
- * Hintergrund-Tasks sind "best effort". Daher konservativ und write-sparend.
+ * Hinweis: Background-Tasks laufen nicht garantiert, sondern "best effort"
+ * (also: das System entscheidet, wann es wirklich ausführt). (best effort)
  */
 const BG_SYNC_INTERVAL_MS = 60 * 60 * 1000; // 60 Minuten
 const BG_SYNC_MIN_STEP_DELTA = 250;
 
 /**
- * Grenzen für das Daily Goal (sollten mit UI/Backend konsistent sein).
+ * Grenzen für das Daily Goal (sollten mit UI/Backend konsistent bleiben).
  */
 const MIN_GOAL = 100;
 const MAX_GOAL = 50000;
 
 /**
- * Clamped eine Zahl in einen Wertebereich.
+ * Begrenzt eine Zahl auf einen Wertebereich.
  */
 function clamp(n: number, min: number, max: number) {
   return Math.max(min, Math.min(max, n));
 }
 
 /**
- * Liefert den Start des Tages (00:00:00.000) als Date.
- * Wird für iOS Step History genutzt.
+ * Start des Tages (00:00:00.000).
+ * iOS braucht das, um "heute" aus der Schritt-Historie zu lesen. (Historie)
  */
 function getStartOfDay(d: Date) {
   const start = new Date(d);
@@ -71,10 +88,11 @@ function getStartOfDay(d: Date) {
 }
 
 /**
- * Liest das zuletzt bekannte Daily Goal aus dem lokalen Cache.
- * Falls kein Cache existiert oder der Wert ungültig ist, wird ein Default verwendet.
+ * Liest das zuletzt bekannte Daily Goal aus dem lokalen Speicher.
+ * Falls nichts da ist: Default.
  *
- * Hintergrund-Tasks sollen möglichst ohne zusätzliche Reads funktionieren, um Akku/Netzwerk zu sparen.
+ * Ziel: Im Hintergrund möglichst unabhängig vom Backend bleiben
+ * (weniger Netzwerk → weniger Akkuverbrauch). (Cache)
  */
 async function getCachedGoal(): Promise<number> {
   try {
@@ -82,14 +100,14 @@ async function getCachedGoal(): Promise<number> {
     const n = raw ? Number(raw) : NaN;
     if (Number.isFinite(n)) return clamp(Math.round(n), MIN_GOAL, MAX_GOAL);
   } catch {
-    // Ignorieren: Background muss stabil bleiben.
+    // Background muss stabil bleiben: Fehler hier ignorieren. (fehlertolerant)
   }
   return 10000;
 }
 
 /**
- * Lädt Steps aus AsyncStorage für den heutigen Tag und initialisiert bei Bedarf einen Reset.
- * Wenn der gespeicherte Tag nicht dem heutigen entspricht, werden die Werte zurückgesetzt.
+ * Holt Schritte aus dem lokalen Speicher für "heute".
+ * Wenn ein neuer Tag begonnen hat, setzen wir den lokalen Zähler zurück.
  */
 async function getStepsFromStorageForToday(): Promise<number> {
   const todayKey = getDayKey(new Date());
@@ -104,7 +122,7 @@ async function getStepsFromStorageForToday(): Promise<number> {
     if (Number.isFinite(parsed)) return parsed;
   }
 
-  // Neuer Tag oder ungültige Daten: Reset im Storage.
+  // Neuer Tag oder kaputte Daten → lokalen Stand auf 0 setzen.
   await Promise.all([
     AsyncStorage.setItem(STORAGE_DAY_KEY, todayKey),
     AsyncStorage.setItem(STORAGE_STEPS_KEY, "0"),
@@ -115,10 +133,12 @@ async function getStepsFromStorageForToday(): Promise<number> {
 
 /**
  * Bestimmt den besten "Heute"-Schrittwert:
- * - Android: Health Connect als bevorzugte Quelle (falls verfügbar), sonst AsyncStorage
- * - iOS: getStepCountAsync (History), sonst AsyncStorage
+ * - Android: Health Connect bevorzugen (falls verfügbar), sonst lokaler Speicher
+ * - iOS: Pedometer-Historie (Systemwert) versuchen, sonst lokaler Speicher
  *
- * Wir korrigieren nur nach oben, damit lokale Werte nicht kleiner werden.
+ * Wichtig:
+ * Wir übernehmen Werte nur, wenn sie höher sind als der lokale Stand,
+ * damit wir uns nicht "zurücksetzen", falls eine Quelle gerade weniger liefert. (nur nach oben korrigieren)
  */
 async function getBestTodaySteps(): Promise<number> {
   const stepsFromStorage = await getStepsFromStorageForToday();
@@ -127,16 +147,17 @@ async function getBestTodaySteps(): Promise<number> {
     try {
       const hcSteps = await readTodayStepsFromHealthConnect();
       if (typeof hcSteps === "number" && hcSteps > stepsFromStorage) {
+        // Systemwert ist besser → lokal aktualisieren.
         await AsyncStorage.setItem(STORAGE_STEPS_KEY, String(hcSteps));
         return hcSteps;
       }
     } catch {
-      // Ignorieren: Health Connect kann fehlen oder fehlschlagen.
+      // Health Connect kann fehlen oder Fehler werfen → dann einfach lokalen Stand nutzen. (fallback)
     }
     return stepsFromStorage;
   }
 
-  // iOS: Systemwert versuchen.
+  // iOS: Schritt-Historie vom System lesen.
   try {
     const start = getStartOfDay(new Date());
     const res = await Pedometer.getStepCountAsync(start, new Date());
@@ -145,18 +166,18 @@ async function getBestTodaySteps(): Promise<number> {
       return res.steps;
     }
   } catch {
-    // Ignorieren: Pedometer History kann fehlschlagen.
+    // Pedometer-Historie kann fehlschlagen → lokalen Stand nutzen. (fallback)
   }
 
   return stepsFromStorage;
 }
 
 /**
- * Entscheidet, ob ein Background-Sync ausgeführt werden soll.
+ * Entscheidet, ob wir jetzt wirklich ins Backend schreiben sollen.
  *
  * Regeln:
- * - neuer Tag: immer syncen (damit der neue Tag im Backend entsteht und Werte konsistent sind)
- * - ansonsten: Zeitintervall oder Step-Delta
+ * - Tageswechsel: immer (damit der neue Tag im Backend sicher angelegt ist)
+ * - sonst: nur wenn genug Zeit vergangen ist ODER genug neue Schritte da sind (Drosselung)
  */
 async function shouldRunBackgroundSync(currentSteps: number): Promise<boolean> {
   const nowMs = Date.now();
@@ -168,7 +189,7 @@ async function shouldRunBackgroundSync(currentSteps: number): Promise<boolean> {
     AsyncStorage.getItem(STORAGE_BG_LAST_SYNC_DAY_KEY),
   ]);
 
-  // Tageswechsel: unabhängig von Zeit/Delta einmal syncen.
+  // Neuer Tag → unabhängig von Zeit/Schritten einmal syncen.
   if (lastDayKeyRaw !== todayKey) return true;
 
   const lastAtMs = lastAtRaw ? Number(lastAtRaw) : 0;
@@ -176,15 +197,18 @@ async function shouldRunBackgroundSync(currentSteps: number): Promise<boolean> {
 
   const timeOk = !Number.isFinite(lastAtMs) || nowMs - lastAtMs >= BG_SYNC_INTERVAL_MS;
 
-  // Bei Reset (neuer Tag) würden negative Deltas entstehen. Das fangen wir durch lastDayKeyRaw ab.
+  // Step-Differenz prüfen: nur schreiben, wenn sich genug verändert hat.
   const deltaOk = !Number.isFinite(lastSteps) || currentSteps - lastSteps >= BG_SYNC_MIN_STEP_DELTA;
 
   return timeOk || deltaOk;
 }
 
 /**
- * Markiert einen erfolgreichen Background-Sync.
- * Wichtig: Nur nach erfolgreichem Firestore-Write setzen, sonst blockieren wir spätere Syncs.
+ * Markiert: "Wir haben erfolgreich synchronisiert".
+ *
+ * Wichtig:
+ * Nur nach erfolgreichem Backend-Schreiben speichern.
+ * Sonst würden wir später fälschlich denken "alles aktuell" und nicht mehr schreiben. (Drosselungs-Marker)
  */
 async function markBackgroundSyncDone(currentSteps: number) {
   const nowMs = Date.now();
@@ -198,16 +222,17 @@ async function markBackgroundSyncDone(currentSteps: number) {
 }
 
 /**
- * Task-Definition:
- * - Wenn kein User: Success (nichts zu tun)
- * - Steps bestimmen
- * - Drosselung prüfen
- * - dailySteps wirklich upserten (inkl. goalReached Detection)
- * - Highscore/Achievements aktualisieren
+ * Task-Definition (wird vom System im Hintergrund aufgerufen):
+ * 1) Wenn kein User → nichts zu tun
+ * 2) Beste Schritte ermitteln
+ * 3) Drosselung prüfen
+ * 4) dailySteps schreiben (inkl. "Ziel erreicht" berechnen)
+ * 5) Highscore aktualisieren
+ * 6) Achievements freischalten
  *
  * Hinweis:
- * upsertDailyStepsAndDetectGoal wird hier bewusst verwendet, damit dailySteps zuverlässig aktualisiert werden.
- * Im Background wird kein Sound/Haptik/Toast ausgelöst; wir schreiben nur den Zustand.
+ * upsertDailyStepsAndDetectGoal arbeitet "in einem sicheren Schritt"
+ * (also ohne Konflikte, wenn mehrere Schreibvorgänge gleichzeitig passieren). (atomar)
  */
 TaskManager.defineTask(TASK_NAME, async () => {
   try {
@@ -223,19 +248,19 @@ TaskManager.defineTask(TASK_NAME, async () => {
       return BackgroundTask.BackgroundTaskResult.Success;
     }
 
-    // Goal aus lokalem Cache holen (best effort).
+    // Goal aus lokalem Speicher holen (wenn keins da: Default). (Cache)
     const goal = await getCachedGoal();
 
-    // 1) dailySteps upserten.
+    // 1) Tageswert speichern und feststellen, ob Ziel erreicht wurde.
     await upsertDailyStepsAndDetectGoal(user.uid, stepsToday, goal);
 
-    // 2) Highscore aktualisieren (transaction-safe).
+    // 2) Highscore updaten, aber nur wenn besser als vorher. (transaktionssicher)
     await updateHighscoreIfBetter(user.uid, stepsToday);
 
-    // 3) Achievements prüfen und ggf. unlocken.
+    // 3) Erfolge prüfen und neu freischalten, falls nötig.
     await unlockAchievementsIfNeeded(user.uid, stepsToday);
 
-    // Nur nach Erfolg: Drosselungsmarker setzen.
+    // Nur nach Erfolg: Drosselung aktualisieren.
     await markBackgroundSyncDone(stepsToday);
 
     return BackgroundTask.BackgroundTaskResult.Success;
@@ -246,12 +271,11 @@ TaskManager.defineTask(TASK_NAME, async () => {
 });
 
 /**
- * Registrierung des Background Tasks.
+ * Registriert den Background Task.
  *
- * Wichtiger Fix:
- * - Restricted ist nicht gleich "verfügbar".
- * - Wir registrieren nur, wenn der Status "Available" ist.
- * - Bei "Denied" oder "Restricted" wird nicht registriert.
+ * Wichtiger Punkt:
+ * "Restricted" heißt nicht "verfügbar".
+ * Wir registrieren nur, wenn das System Background Tasks wirklich erlaubt. (Available)
  */
 export async function registerStepsBackgroundTask() {
   try {
@@ -264,17 +288,18 @@ export async function registerStepsBackgroundTask() {
     if (isRegistered) return;
 
     await BackgroundTask.registerTaskAsync(TASK_NAME, {
-      // Das System entscheidet final, wann tatsächlich ausgeführt wird.
+      // Das System entscheidet am Ende, wann es wirklich läuft. (best effort)
       minimumInterval: 15 * 60, // 15 Minuten
     });
   } catch (e) {
-    // Background-Registrierung darf nie den App-Start crashen.
+    // Darf nie den App-Start crashen. (fehlertolerant)
     console.log("registerStepsBackgroundTask failed:", e);
   }
 }
 
 /**
- * Entfernt die Registrierung des Tasks.
+ * Entfernt die Registrierung des Background Tasks.
+ * (z. B. wenn User Tracking deaktiviert oder beim Logout.)
  */
 export async function unregisterStepsBackgroundTask() {
   try {
@@ -283,7 +308,7 @@ export async function unregisterStepsBackgroundTask() {
 
     await BackgroundTask.unregisterTaskAsync(TASK_NAME);
   } catch (e) {
-    // Unregister ist ebenfalls best effort.
+    // Ebenfalls nur "best effort". (fehlertolerant)
     console.log("unregisterStepsBackgroundTask failed:", e);
   }
 }
