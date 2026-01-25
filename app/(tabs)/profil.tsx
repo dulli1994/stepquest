@@ -2,8 +2,8 @@ import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from "expo-linear-gradient";
-import { router } from "expo-router";
 import * as Location from "expo-location";
+import { router } from "expo-router";
 import { Pedometer } from "expo-sensors";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -23,14 +23,14 @@ import {
 
 import { showToast } from "../../src/components/ToastProvider";
 import { logout } from "../../src/services/auth";
+import { getCurrentStreak, getDailyGoal, getUser, setDailyGoal } from "../../src/services/db";
+import { auth } from "../../src/services/firebase";
 import {
   cancelDailyReminder,
   REMINDER_HOUR,
   REMINDER_MINUTE,
   scheduleDailyReminder,
 } from "../../src/services/notifications";
-import { getCurrentStreak, getDailyGoal, getUser, setDailyGoal } from "../../src/services/db";
-import { auth } from "../../src/services/firebase";
 
 /**
  * Diese Keys müssen mit deiner Home-Seite übereinstimmen.
@@ -484,6 +484,20 @@ export default function Profil() {
     <ScrollView style={styles.container} showsVerticalScrollIndicator={false}>
       <View style={styles.headerSpacer} />
 
+      {/* --- NEUER HEADER MIT LOGO --- */}
+      <View style={styles.headerRow}>
+        <LinearGradient
+          colors={["#5b72ff", "#8b5cf6"]}
+          style={styles.logoContainer}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+        >
+          <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
+        </LinearGradient>
+        <Text style={styles.appTitle}>StepQuest</Text>
+      </View>
+      {/* --------------------------- */}
+
       {/* Profil Header Card */}
       <LinearGradient colors={["#5b72ff", "#8b5cf6"]} style={styles.heroCard}>
         <View style={styles.profileInfo}>
@@ -713,7 +727,34 @@ export default function Profil() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
+  
   headerSpacer: { height: 60 },
+  
+  // --- HEADER STYLES ---
+  headerRow: { 
+    flexDirection: 'row', 
+    alignItems: 'center', 
+    marginLeft: 22, 
+    marginBottom: 20 
+  },
+  logoContainer: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
+    shadowColor: "#5b72ff",
+    shadowOpacity: 0.3,
+    shadowRadius: 5,
+    elevation: 4
+  },
+  appTitle: { 
+    fontSize: 28, 
+    fontWeight: "900", 
+    color: "#1e293b" 
+  },
+  // ---------------------
 
   heroCard: {
     marginHorizontal: 20,

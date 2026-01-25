@@ -259,11 +259,7 @@ export default function Highscore() {
 
   return (
     <View style={styles.container}>
-      {/* WICHTIG: Blauer Header entfernt. 
-         Der Header wird nun als Teil der Liste gescrollt (ListHeaderComponent),
-         um das Design von "Erfolge" zu matchen.
-      */}
-
+      
       <FlatList
         data={listData}
         keyExtractor={(item) => item.uid}
@@ -271,15 +267,16 @@ export default function Highscore() {
         showsVerticalScrollIndicator={false}
         ListHeaderComponent={() => (
           <View>
-            {/* NEUER HEADER (Wie in Erfolge) */}
+            
+            {/* --- NEUER HEADER START --- */}
             <View style={styles.headerSpacer} />
             <Text style={styles.appTitle}>StepQuest</Text>
-            {/* ENDE NEUER HEADER */}
 
             <View style={styles.subHeader}>
               <Text style={styles.subHeaderTitle}>Rangliste</Text>
               <Text style={styles.subHeaderSubtitle}>Diese Woche</Text>
             </View>
+            {/* --- NEUER HEADER ENDE --- */}
 
             <View style={styles.podiumContainer}>
               <PodiumItem item={second} rank={2} color="#A0A0A0" height={100} />
@@ -342,9 +339,9 @@ export default function Highscore() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#fcfcfc" }, // Farbe angepasst an Erfolge Screen
+  container: { flex: 1, backgroundColor: "#fcfcfc" },
   center: { flex: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 24 },
-  loadingText: { marginTop: 10, color: "#666" },
+  loadingText: { marginTop: 10, color: "#64748b" },
 
   errorTitle: { fontSize: 18, fontWeight: "800", color: "#111", marginBottom: 8, textAlign: "center" },
   errorText: { fontSize: 14, color: "#444", textAlign: "center", marginBottom: 16 },
@@ -353,14 +350,13 @@ const styles = StyleSheet.create({
   retryButtonDisabled: { opacity: 0.6 },
   retryButtonText: { color: "#fff", fontSize: 14, fontWeight: "700" },
 
-  // --- NEUE HEADER STYLES (1:1 aus Erfolge.tsx) ---
+  // --- STYLES ANGEPASST AN BUDDY.TSX ---
   headerSpacer: { height: 60 },
   appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b", marginLeft: 22, marginBottom: 10 },
-  // ------------------------------------------------
-
-  subHeader: { alignItems: "center", marginTop: 10, marginBottom: 20 },
-  subHeaderTitle: { fontSize: 20, fontWeight: "700", color: "#333" },
-  subHeaderSubtitle: { fontSize: 14, color: "#888" },
+  subHeader: { alignItems: "center", marginBottom: 20 },
+  subHeaderTitle: { fontSize: 20, fontWeight: "700", color: "#1e293b", marginBottom: 4 },
+  subHeaderSubtitle: { fontSize: 13, color: "#64748b" },
+  // -------------------------------------
 
   podiumContainer: {
     flexDirection: "row",
@@ -384,8 +380,8 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   avatarText: { color: "#fff", fontWeight: "bold", fontSize: 16 },
-  podiumName: { fontSize: 13, fontWeight: "bold", color: "#555", marginBottom: 2 },
-  podiumSteps: { fontSize: 12, color: "#888", marginBottom: 6 },
+  podiumName: { fontSize: 13, fontWeight: "bold", color: "#64748b", marginBottom: 2 },
+  podiumSteps: { fontSize: 12, color: "#94a3b8", marginBottom: 6 },
   podiumBar: {
     width: "100%",
     borderTopLeftRadius: 10,
@@ -407,14 +403,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     marginBottom: 10,
   },
-  listTitle: { fontSize: 18, fontWeight: "700", color: "#333" },
+  listTitle: { fontSize: 18, fontWeight: "700", color: "#1e293b" },
   myRankContainer: {
-    backgroundColor: "#E0E0E0",
+    backgroundColor: "#e2e8f0",
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 12,
   },
-  myRankText: { fontSize: 12, fontWeight: "600", color: "#555" },
+  myRankText: { fontSize: 12, fontWeight: "600", color: "#64748b" },
 
   cardItem: {
     flexDirection: "row",
@@ -433,7 +429,7 @@ const styles = StyleSheet.create({
   },
   cardItemMe: { borderColor: "#4F8EF7", borderWidth: 2, backgroundColor: "#F4F9FF" },
   rankCircle: { width: 30, marginRight: 8, alignItems: "center" },
-  rankText: { fontSize: 16, fontWeight: "bold", color: "#888" },
+  rankText: { fontSize: 16, fontWeight: "bold", color: "#94a3b8" },
   avatarSmall: {
     width: 42,
     height: 42,
@@ -443,18 +439,18 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginRight: 14,
   },
-  avatarSmallText: { fontWeight: "bold", color: "#666", fontSize: 14 },
+  avatarSmallText: { fontWeight: "bold", color: "#64748b", fontSize: 14 },
   infoCol: { flex: 1 },
-  nameText: { fontSize: 15, fontWeight: "700", color: "#333" },
-  stepsLabel: { fontSize: 12, color: "#999" },
-  scoreText: { fontSize: 18, fontWeight: "900", color: "#333" },
+  nameText: { fontSize: 15, fontWeight: "700", color: "#1e293b" },
+  stepsLabel: { fontSize: 12, color: "#94a3b8" },
+  scoreText: { fontSize: 18, fontWeight: "900", color: "#1e293b" },
 
   stickyFooter: {
     position: "absolute",
     bottom: 20,
     left: 20,
     right: 20,
-    backgroundColor: "#222",
+    backgroundColor: "#1e293b",
     borderRadius: 20,
     padding: 16,
     shadowColor: "#000",
@@ -468,14 +464,14 @@ const styles = StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: "#444",
+    backgroundColor: "#334155",
     justifyContent: "center",
     alignItems: "center",
     marginRight: 12,
   },
   rankTextFooter: { color: "#fff", fontWeight: "bold", fontSize: 14 },
   footerInfo: { flex: 1 },
-  footerLabel: { color: "#aaa", fontSize: 11, fontWeight: "600", textTransform: "uppercase" },
+  footerLabel: { color: "#94a3b8", fontSize: 11, fontWeight: "600", textTransform: "uppercase" },
   footerName: { color: "#fff", fontSize: 15, fontWeight: "bold" },
   footerScore: { color: "#4F8EF7", fontSize: 22, fontWeight: "900" },
 });

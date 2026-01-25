@@ -152,6 +152,7 @@ Du brauchst entweder einen **Development Build (Dev Client)** oder eine **Previe
 
 ```bash
 eas login
+npm install -g eas-cli
 ```
 
 2) Development-Build erstellen (APK, internal distribution):

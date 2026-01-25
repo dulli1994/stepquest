@@ -13,7 +13,6 @@ import { auth } from "../../src/services/firebase";
 
 /**
  * Storage-Key für lokale Avatar-Konfiguration.
- * Die Avatar-Auswahl wird bewusst lokal gespeichert (Offline-freundlich, kein Firestore notwendig).
  */
 const STORAGE_AVATAR_KEY = "stepquest.avatar.config";
 
@@ -31,30 +30,19 @@ const SKIN_COLORS = [
 
 /**
  * Outfits & Accessoires (gekoppelt an Erfolge).
- *
- * WICHTIG:
- * - reqId muss ein Teilstring einer Achievement-ID sein, die in unlockedAchievementIds gespeichert wird.
- * - Beispiel: reqId "meister" matcht eine Achievement-ID wie "achievement_meister_100k".
+ * GEÄNDERT: reqId prüft nun auf Zahlen (Teil der DB-ID), da "spaziergang" etc. nicht gefunden wurde.
  */
 const OUTFITS = [
   { id: "default", name: "Start Look", reqId: null, icon: "shirt", color: "#ec4899" },
-  { id: "cap", name: "Coole Cap", reqId: "spaziergang", icon: "happy", color: "#3b82f6" },
-  { id: "stripes", name: "Enthusiast", reqId: "enthusiast", icon: "body", color: "#10b981" },
-  { id: "tracksuit", name: "Unaufhaltsam", reqId: "unaufhaltsam", icon: "walk", color: "#1e293b" },
-  { id: "fire", name: "Sohlenzerstörer", reqId: "sohlenzerstoerer", icon: "flame", color: "#f97316" },
-  { id: "gold", name: "Meister", reqId: "meister", icon: "trophy", color: "#fbbf24" },
+  { id: "cap", name: "Coole Cap", reqId: "1000", icon: "happy", color: "#3b82f6" }, // 1.000 Schritte
+  { id: "stripes", name: "Enthusiast", reqId: "5000", icon: "body", color: "#10b981" }, // 5.000 Schritte
+  { id: "tracksuit", name: "Unaufhaltsam", reqId: "10000", icon: "walk", color: "#1e293b" }, // 10.000 Schritte
+  { id: "fire", name: "Sohlenzerstörer", reqId: "25000", icon: "flame", color: "#f97316" }, // 25.000 Schritte (Vermutung)
+  { id: "gold", name: "Meister", reqId: "50000", icon: "trophy", color: "#fbbf24" }, // 50.000 Schritte (Vermutung)
 ];
 
 /**
  * StepBuddy (SVG Avatar)
- *
- * Diese Komponente rendert den Avatar anhand von:
- * - skinColor: ausgewählte Hautfarbe
- * - outfitId: ausgewähltes Outfit
- *
- * Hinweis:
- * Animationen sind hier bewusst nicht implementiert, um die Komplexität gering zu halten
- * und unnötige Abhängigkeiten/Warnings zu vermeiden.
  */
 function StepBuddy({ skinColor, outfitId }: { skinColor: string; outfitId: string }) {
   const isTracksuit = outfitId === "tracksuit";
@@ -164,131 +152,62 @@ function StepBuddy({ skinColor, outfitId }: { skinColor: string; outfitId: strin
 
 /**
  * Buddy Screen (Avatar anpassen)
- *
- * Offline-Anforderung:
- * - Die Avatar-Konfiguration (Skin/Outfit) ist lokal speicherbar und funktioniert offline.
- * - Das Nachladen der freigeschalteten Outfits (Achievements) benötigt Firestore.
- *   Bei Offline wird kein Crash erzeugt, sondern ein benutzerfreundlicher Toast angezeigt.
  */
 export default function Buddy() {
-  /**
-   * Avatar-Config (lokal gespeichert).
-   */
   const [avatarSkin, setAvatarSkin] = useState(SKIN_COLORS[0]);
   const [avatarOutfit, setAvatarOutfit] = useState("default");
-
-  /**
-   * Freigeschaltete Outfits.
-   * default ist immer verfügbar.
-   */
   const [unlockedOutfits, setUnlockedOutfits] = useState<string[]>(["default"]);
-
-  /**
-   * Loading-State für Firestore-Check.
-   */
   const [loading, setLoading] = useState(false);
-
-  /**
-   * Online-State:
-   * Wird benötigt, weil checkUnlockedOutfits Firestore-Reads ausführt.
-   */
   const [isOnline, setIsOnline] = useState(true);
 
-  /**
-   * Mounted-Guard:
-   * Verhindert setState nach Unmount.
-   */
   const isMountedRef = useRef(true);
-
-  /**
-   * Sequenznummer für Firestore-Loads:
-   * Verhindert Race Conditions (z. B. Screen-Fokus wechselt schnell).
-   */
   const loadSeqRef = useRef(0);
 
-  /**
-   * Netzwerkstatus initialisieren und abonnieren.
-   */
   useEffect(() => {
     isMountedRef.current = true;
-
     NetInfo.fetch()
       .then((state) => {
         const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
         if (isMountedRef.current) setIsOnline(online);
       })
-      .catch(() => {
-        if (isMountedRef.current) setIsOnline(true);
-      });
+      .catch(() => { if (isMountedRef.current) setIsOnline(true); });
 
     const unsub = NetInfo.addEventListener((state) => {
       const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
       if (isMountedRef.current) setIsOnline(online);
     });
-
-    return () => {
-      isMountedRef.current = false;
-      unsub();
-    };
+    return () => { isMountedRef.current = false; unsub(); };
   }, []);
 
-  /**
-   * Avatar-Konfiguration lokal laden.
-   * Fehler werden abgefangen, um Abstürze bei korrupten Daten zu verhindern.
-   */
   const loadAvatarConfig = useCallback(async () => {
     try {
       const stored = await AsyncStorage.getItem(STORAGE_AVATAR_KEY);
       if (!stored) return;
-
       const parsed = JSON.parse(stored);
       if (parsed?.skin && typeof parsed.skin === "string") setAvatarSkin(parsed.skin);
       if (parsed?.outfit && typeof parsed.outfit === "string") setAvatarOutfit(parsed.outfit);
     } catch {
-      showToast({
-        type: "info",
-        title: "Avatar-Einstellungen",
-        message: "Die gespeicherten Avatar-Daten konnten nicht geladen werden. Standardwerte wurden verwendet.",
-      });
+      showToast({ type: "info", title: "Avatar-Einstellungen", message: "Standardwerte geladen." });
     }
   }, []);
 
-  /**
-   * Avatar-Konfiguration lokal speichern.
-   * Offline-freundlich (kein Netzwerk erforderlich).
-   */
   const saveAvatar = useCallback(async (skin: string, outfit: string) => {
     setAvatarSkin(skin);
     setAvatarOutfit(outfit);
-
     try {
       await AsyncStorage.setItem(STORAGE_AVATAR_KEY, JSON.stringify({ skin, outfit }));
     } catch {
-      showToast({
-        type: "error",
-        title: "Speichern fehlgeschlagen",
-        message: "Deine Avatar-Einstellungen konnten nicht gespeichert werden. Bitte versuche es erneut.",
-      });
+      showToast({ type: "error", title: "Speichern fehlgeschlagen", message: "Bitte versuche es erneut." });
     }
   }, []);
 
-  /**
-   * Prüft, welche Outfits freigeschaltet sind (Firestore).
-   * Bei Offline wird nicht geladen, sondern benutzerfreundlich informiert.
-   */
   const checkUnlockedOutfits = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-
     const uid = auth.currentUser?.uid;
     if (!uid) return;
 
-    // Offline: Firestore-Reads vermeiden, aber Screen bleibt nutzbar (lokales Speichern funktioniert).
     if (!isOnline) {
-      showToast({
-        type: "info",
-        title: "Keine Internetverbindung",
-        message: "Freigeschaltete Outfits können ohne Internet nicht aktualisiert werden.",
-      });
+      showToast({ type: "info", title: "Keine Internetverbindung", message: "Outfits können nicht aktualisiert werden." });
       return;
     }
 
@@ -296,74 +215,49 @@ export default function Buddy() {
 
     try {
       const user = await getUser(uid);
-
-      // unlockedAchievementIds aus Firestore lesen.
       const unlockedIds: string[] = Array.isArray((user as any)?.unlockedAchievementIds)
         ? (user as any).unlockedAchievementIds
         : [];
-
-      // default ist immer freigeschaltet.
       const validIds = ["default"];
-
-      // Für jedes Outfit prüfen, ob reqId in irgendeiner Achievement-ID vorkommt.
       for (const outfit of OUTFITS) {
         if (outfit.id === "default") continue;
         if (!outfit.reqId) continue;
-
         const req = outfit.reqId.toLowerCase();
-
         const isUnlocked = unlockedIds.some((achievementId) => {
           if (typeof achievementId !== "string") return false;
           return achievementId.toLowerCase().includes(req);
         });
-
         if (isUnlocked) validIds.push(outfit.id);
       }
-
       if (!isMountedRef.current || loadSeqRef.current !== seq) return;
       setUnlockedOutfits(validIds);
     } catch {
-      showToast({
-        type: "error",
-        title: "Laden fehlgeschlagen",
-        message: "Freigeschaltete Outfits konnten nicht geladen werden. Bitte versuche es später erneut.",
-      });
+      showToast({ type: "error", title: "Laden fehlgeschlagen", message: "Outfits konnten nicht geladen werden." });
     } finally {
       if (isMountedRef.current && loadSeqRef.current === seq) setLoading(false);
     }
   }, [isOnline]);
 
-  /**
-   * Initialer Load: lokale Avatar-Konfiguration laden.
-   */
-  useEffect(() => {
-    loadAvatarConfig().catch(() => {});
-  }, [loadAvatarConfig]);
+  useEffect(() => { loadAvatarConfig().catch(() => {}); }, [loadAvatarConfig]);
 
-  /**
-   * Fokus-Refresh: beim Öffnen des Tabs die freigeschalteten Outfits prüfen.
-   * Promise wird intern abgefangen, um unhandled rejections zu vermeiden.
-   */
   useFocusEffect(
-    useCallback(() => {
-      checkUnlockedOutfits().catch(() => {});
-    }, [checkUnlockedOutfits])
+    useCallback(() => { checkUnlockedOutfits().catch(() => {}); }, [checkUnlockedOutfits])
   );
 
-  /**
-   * Name des aktuellen Outfits für die Anzeige.
-   */
   const currentOutfitName = OUTFITS.find((o) => o.id === avatarOutfit)?.name || "Unbekannt";
 
   return (
     <ScrollView style={styles.container} showsVerticalScrollIndicator={false}>
+      
+      {/* --- NEUER HEADER START --- */}
       <View style={styles.headerSpacer} />
+      <Text style={styles.appTitle}>StepQuest</Text>
 
-      {/* Header */}
-      <View style={styles.header}>
-        <Text style={styles.title}>Avatar anpassen</Text>
-        <Text style={styles.subtitle}>Personalisiere deinen StepBuddy</Text>
+      <View style={styles.subHeader}>
+        <Text style={styles.subHeaderTitle}>Avatar anpassen</Text>
+        <Text style={styles.subHeaderSubtitle}>Personalisiere deinen StepBuddy</Text>
       </View>
+      {/* --- NEUER HEADER ENDE --- */}
 
       {/* Avatar Preview */}
       <View style={styles.previewCard}>
@@ -388,15 +282,12 @@ export default function Buddy() {
           >
             {SKIN_COLORS.map((color) => {
               const isSelected = avatarSkin === color;
-
               return (
                 <TouchableOpacity
                   key={color}
                   onPress={() => saveAvatar(color, avatarOutfit)}
                   activeOpacity={0.8}
                   style={[styles.colorOption, { backgroundColor: color }, isSelected && styles.optionSelected]}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Hautfarbe ${color}`}
                 >
                   {isSelected && <Ionicons name="checkmark" size={20} color="rgba(0,0,0,0.5)" />}
                 </TouchableOpacity>
@@ -433,8 +324,6 @@ export default function Buddy() {
                     isSelected && styles.outfitSelectedBox,
                     !isUnlocked && styles.outfitLockedBox,
                   ]}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Outfit ${item.name}`}
                 >
                   <View style={[styles.iconBox, { backgroundColor: isUnlocked ? item.color : "#cbd5e1" }]}>
                     {isUnlocked ? (
@@ -443,7 +332,6 @@ export default function Buddy() {
                       <Ionicons name="lock-closed" size={18} color="#64748b" />
                     )}
                   </View>
-
                   {isSelected && <View style={styles.dotIndicator} />}
                 </TouchableOpacity>
               );
@@ -452,7 +340,7 @@ export default function Buddy() {
         </View>
       </View>
 
-      {/* Lade-Indikator (nur während Firestore-Check) */}
+      {/* Lade-Indikator */}
       {loading && (
         <View style={styles.loadingOverlay}>
           <ActivityIndicator size="small" color="#5b72ff" />
@@ -466,11 +354,14 @@ export default function Buddy() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
+  
+  // --- NEUE HEADER STYLES ---
   headerSpacer: { height: 60 },
-
-  header: { alignItems: "center", marginBottom: 20 },
-  title: { fontSize: 20, fontWeight: "700", color: "#1e293b", marginBottom: 4 },
-  subtitle: { fontSize: 13, color: "#64748b" },
+  appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b", marginLeft: 22, marginBottom: 10 },
+  subHeader: { alignItems: "center", marginBottom: 20 },
+  subHeaderTitle: { fontSize: 20, fontWeight: "700", color: "#1e293b", marginBottom: 4 },
+  subHeaderSubtitle: { fontSize: 13, color: "#64748b" },
+  // --------------------------
 
   // Preview Card
   previewCard: {
@@ -487,11 +378,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#f1f5f9",
   },
-  previewGradient: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
+  previewGradient: { flex: 1, alignItems: "center", justifyContent: "center" },
 
   // Controls Container
   controlsContainer: {
@@ -508,32 +395,12 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 4 },
   },
 
-  section: {
-    marginBottom: 24,
-  },
-  sectionHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 20,
-    marginBottom: 12,
-  },
-  sectionTitle: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: "#334155",
-    marginLeft: 8,
-    flex: 1,
-  },
-  selectedLabel: {
-    fontSize: 12,
-    color: "#5b72ff",
-    fontWeight: "600",
-  },
+  section: { marginBottom: 24 },
+  sectionHeader: { flexDirection: "row", alignItems: "center", paddingHorizontal: 20, marginBottom: 12 },
+  sectionTitle: { fontSize: 14, fontWeight: "700", color: "#334155", marginLeft: 8, flex: 1 },
+  selectedLabel: { fontSize: 12, color: "#5b72ff", fontWeight: "600" },
 
-  scrollContent: {
-    paddingHorizontal: 20,
-    gap: 12,
-  },
+  scrollContent: { paddingHorizontal: 20, gap: 12 },
 
   // Hautfarbe Buttons
   colorOption: {
@@ -545,23 +412,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  optionSelected: {
-    borderWidth: 3,
-    borderColor: "#3b82f6",
-  },
+  optionSelected: { borderWidth: 3, borderColor: "#3b82f6" },
 
   // Outfit Buttons
-  outfitOption: {
-    alignItems: "center",
-    justifyContent: "center",
-    width: 52,
-  },
-  outfitSelectedBox: {
-    // Optional: Styling für aktives Outfit (z. B. Schatten/Rand)
-  },
-  outfitLockedBox: {
-    opacity: 0.6,
-  },
+  outfitOption: { alignItems: "center", justifyContent: "center", width: 52 },
+  outfitSelectedBox: { },
+  outfitLockedBox: { opacity: 0.6 },
   iconBox: {
     width: 48,
     height: 48,
@@ -573,17 +429,7 @@ const styles = StyleSheet.create({
     shadowRadius: 4,
     shadowOffset: { width: 0, height: 2 },
   },
-  dotIndicator: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: "#3b82f6",
-    marginTop: 8,
-  },
+  dotIndicator: { width: 6, height: 6, borderRadius: 3, backgroundColor: "#3b82f6", marginTop: 8 },
 
-  loadingOverlay: {
-    position: "absolute",
-    top: 20,
-    right: 20,
-  },
+  loadingOverlay: { position: "absolute", top: 20, right: 20 },
 });

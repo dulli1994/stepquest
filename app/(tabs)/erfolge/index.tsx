@@ -18,8 +18,6 @@ import { useToast } from "../../../src/components/ToastProvider";
 import { getMyBest, getUser } from "../../../src/services/db";
 import { auth, db } from "../../../src/services/firebase";
 
-
-
 /**
  * Konfiguration: Belohnungen (lesbare Namen) pro Achievement-Teilstring.
  * Diese Map dient nur der UI-Anzeige und ist nicht sicherheitskritisch.
@@ -285,7 +283,20 @@ export default function Erfolge() {
         ListHeaderComponent={
           <View>
             <View style={styles.headerSpacer} />
-            <Text style={styles.appTitle}>StepQuest</Text>
+
+            {/* --- NEUER HEADER MIT LOGO (passend zu Home/Profil) --- */}
+            <View style={styles.headerRow}>
+               <LinearGradient
+                  colors={["#5b72ff", "#8b5cf6"]}
+                  style={styles.logoContainer}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 1 }}
+               >
+                  <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
+               </LinearGradient>
+               <Text style={styles.appTitle}>StepQuest</Text>
+            </View>
+            {/* ---------------------------------------------------- */}
 
             <LinearGradient
               colors={["#FDC700", "#FF6900"]}
@@ -411,7 +422,32 @@ const styles = StyleSheet.create({
   },
 
   headerSpacer: { height: 60 },
-  appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b", marginLeft: 22, marginBottom: 10 },
+
+  // --- HEADER ROW STYLES ---
+  headerRow: { 
+    flexDirection: 'row', 
+    alignItems: 'center', 
+    marginLeft: 22, 
+    marginBottom: 20 
+  },
+  logoContainer: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
+    shadowColor: "#5b72ff",
+    shadowOpacity: 0.3,
+    shadowRadius: 5,
+    elevation: 4
+  },
+  appTitle: { 
+    fontSize: 28, 
+    fontWeight: "900", 
+    color: "#1e293b" 
+  },
+  // -------------------------
 
   heroCard: {
     marginHorizontal: 20,
