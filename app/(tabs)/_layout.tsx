@@ -24,7 +24,7 @@ export default function TabLayout() {
         tabBarActiveTintColor: "#111",
       }}
     >
-      {/* Home Tab: Einstieg/Übersicht */}
+      {/* Home Tab: Einstieg / Übersicht */}
       <Tabs.Screen
         name="home"
         options={{
@@ -53,11 +53,12 @@ export default function TabLayout() {
         }}
       />
 
-      /**
-       * Erfolge Tab:
-       * - Der Ordner app/(tabs)/erfolge/ wird automatisch als Tab angezeigt.
-       * - index.tsx ist die Hauptseite des Tabs.
-       */
+      {/*
+        Erfolge Tab:
+        - Der Ordner app/(tabs)/erfolge/ wird automatisch als Tab angezeigt
+        - index.tsx ist die Hauptseite des Tabs
+        (Master-Ansicht)
+      */}
       <Tabs.Screen
         name="erfolge"
         options={{
