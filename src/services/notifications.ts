@@ -11,8 +11,6 @@ import * as Notifications from "expo-notifications";
  * - Tägliche lokale Erinnerung um 11:00 (Gerätezeit)
  * - Duplikate vermeiden (wir speichern die scheduledNotificationId)
  *
- * Install (falls nicht vorhanden):
- *   npx expo install expo-notifications
  */
 
 const STORAGE_KEYS = {
@@ -20,8 +18,8 @@ const STORAGE_KEYS = {
 } as const;
 
 // Reminder Zeit (lokale Zeit)
-export const REMINDER_HOUR = 15;
-export const REMINDER_MINUTE = 7;
+export const REMINDER_HOUR = 11;
+export const REMINDER_MINUTE = 30;
 
 // Android Channel
 export const ANDROID_CHANNEL_ID = "daily-reminder";

@@ -1,8 +1,3 @@
-import { Ionicons } from "@expo/vector-icons";
-import NetInfo from "@react-native-community/netinfo";
-import { LinearGradient } from "expo-linear-gradient";
-import { router, useFocusEffect } from "expo-router";
-import { collection, getDocs, orderBy, query } from "firebase/firestore";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -14,13 +9,33 @@ import {
   View,
 } from "react-native";
 
+import { Ionicons } from "@expo/vector-icons";
+import NetInfo from "@react-native-community/netinfo";
+import { LinearGradient } from "expo-linear-gradient";
+import { router, useFocusEffect } from "expo-router";
+import { collection, getDocs, orderBy, query } from "firebase/firestore";
+
 import { useToast } from "../../../src/components/ToastProvider";
 import { getMyBest, getUser } from "../../../src/services/db";
 import { auth, db } from "../../../src/services/firebase";
 
 /**
- * Konfiguration: Belohnungen (lesbare Namen) pro Achievement-Teilstring.
- * Diese Map dient nur der UI-Anzeige und ist nicht sicherheitskritisch.
+ * ============================================================================
+ * Master-Ansicht (Liste) für Erfolge
+ * ============================================================================
+ * Diese Datei ist die "Master View": sie zeigt eine übersichtliche Liste aller Erfolge.
+ * Beim Tap auf einen Eintrag navigieren wir zur Detailansicht ([id]) und geben die Daten
+ * direkt mit, damit die Detailseite sofort etwas anzeigen kann. (Master-Detail)
+ *
+ * Vorteil:
+ * - Detailseite muss nicht zwingend erneut laden und kann auch offline sofort rendern,
+ *   weil sie die wichtigsten Infos bereits bekommt. (Vorab-Daten / Prefill)
+ */
+
+/**
+ * Konfiguration: Belohnungen pro Achievement-Teilstring.
+ * Das ist nur für die Anzeige gedacht und hat keine sicherheitskritische Funktion,
+ * weil das Backend weiterhin entscheidet, was wirklich freigeschaltet ist. (UI-Heuristik)
  */
 const UNLOCK_REWARDS: Record<string, string> = {
   spaziergang: "Kopfbedeckung: Blaue Cap",
@@ -38,6 +53,12 @@ type Achievement = {
   order?: number;
 };
 
+/**
+ * Erweiterte Zeile für die UI:
+ * - isUnlocked: ob der Erfolg schon erreicht wurde
+ * - pct: Fortschritt 0..1
+ * - remaining: noch fehlende Schritte
+ */
 type AchievementRow = Achievement & {
   isUnlocked: boolean;
   pct: number; // 0..1
@@ -45,7 +66,7 @@ type AchievementRow = Achievement & {
 };
 
 /**
- * Klemmt eine Zahl auf den Bereich [0, 1].
+ * Begrenzt eine Zahl auf den Bereich [0, 1], damit Progress-Bars nie "überlaufen".
  */
 function clamp01(n: number) {
   if (!Number.isFinite(n)) return 0;
@@ -53,28 +74,34 @@ function clamp01(n: number) {
 }
 
 /**
- * Formatiert eine Zahl als positive Ganzzahl für die Anzeige.
+ * Formatiert eine Zahl für die Anzeige (immer >= 0, keine Nachkommastellen).
  */
 function formatInt(n: number) {
   return Math.max(0, Math.floor(Number.isFinite(n) ? n : 0)).toLocaleString("de-DE");
 }
 
 /**
- * Icon-Mapping für Achievements.
- * Diese Heuristik ist rein für die UI und darf im Zweifel "fallbacken".
+ * Icon-Auswahl anhand der ID.
+ * Wir nutzen hier eine grobe Zuordnung, weil Achievements aus der DB kommen können
+ * und nicht jedes Achievement einen fixen Icon-Key hat. (Heuristik)
+ *
+ * Falls kein Match passt, nehmen wir ein neutrales Standard-Icon. (Fallback)
  */
 function getIconNameForAchievement(id: string): keyof typeof Ionicons.glyphMap {
   const key = (id || "").toLowerCase();
+
   if (key.includes("erste") || key.includes("first")) return "walk-outline";
   if (key.includes("meister") || key.includes("10k")) return "trophy-outline";
   if (key.includes("woche") || key.includes("streak")) return "calendar-outline";
   if (key.includes("blitz") || key.includes("speed")) return "flash-outline";
   if (key.includes("stern") || key.includes("rank")) return "star-outline";
+
   return "medal-outline";
 }
 
 /**
- * Prüft, ob für die Achievement-ID eine Belohnung hinterlegt ist.
+ * Prüft, ob wir für eine Achievement-ID einen lesbaren Reward-Text anzeigen können.
+ * Wir suchen nach Teilstrings, weil eure IDs offenbar Präfixe/Suffixe enthalten können.
  */
 function getRewardName(id: string): string | null {
   const lowerId = (id || "").toLowerCase();
@@ -83,23 +110,55 @@ function getRewardName(id: string): string | null {
 }
 
 /**
- * Erfolge Screen
+ * ============================================================================
+ * Screen: Erfolge (Master View)
+ * ============================================================================
  */
 export default function Erfolge() {
   const { showToast } = useToast();
 
+  /**
+   * Online-Status:
+   * Firestore Reads brauchen Internet. Darum blocken wir Laden/Refresh offline
+   * und zeigen eine klare Meldung. (Connectivity)
+   */
   const [isOnline, setIsOnline] = useState(true);
+
+  /**
+   * Loading-Flags:
+   * - loading: initialer Ladezustand (beim ersten Betreten)
+   * - refreshing: Pull-to-refresh Zustand
+   */
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
+  /**
+   * Daten:
+   * - myBest: persönlicher Bestwert (z. B. beste Tages-Schritte)
+   * - unlocked: Set mit IDs der freigeschalteten Achievements
+   * - achievements: Definitionen aus der DB
+   */
   const [myBest, setMyBest] = useState(0);
   const [unlocked, setUnlocked] = useState<Set<string>>(new Set());
   const [achievements, setAchievements] = useState<Achievement[]>([]);
+
+  /**
+   * Fehlertext für den Screen (wird im UI angezeigt).
+   */
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  /**
+   * Guards:
+   * - isMountedRef verhindert setState nach Unmount (z. B. wenn der User schnell wechselt). (Unmount Guard)
+   * - loadSeqRef sorgt dafür, dass nur das letzte Laden-Ergebnis gewinnt. (Race Condition)
+   */
   const isMountedRef = useRef(true);
   const loadSeqRef = useRef(0);
 
+  /**
+   * Netzwerkstatus beobachten.
+   * isInternetReachable kann undefined sein, darum Fallback auf isConnected.
+   */
   useEffect(() => {
     isMountedRef.current = true;
 
@@ -123,6 +182,9 @@ export default function Erfolge() {
     };
   }, []);
 
+  /**
+   * Einheitliche Fehlertoasts je nach Situation.
+   */
   const showLoadErrorToast = useCallback(
     (kind: "offline" | "load" | "refresh") => {
       if (kind === "offline") {
@@ -133,6 +195,7 @@ export default function Erfolge() {
         });
         return;
       }
+
       if (kind === "refresh") {
         showToast({
           type: "error",
@@ -141,6 +204,7 @@ export default function Erfolge() {
         });
         return;
       }
+
       showToast({
         type: "error",
         title: "Laden fehlgeschlagen",
@@ -150,25 +214,40 @@ export default function Erfolge() {
     [showToast]
   );
 
+  /**
+   * Lädt alle Daten, die wir für die Master-Liste brauchen:
+   * 1) Achievement-Definitionen (achievements collection)
+   * 2) User-Daten (welche Achievements sind freigeschaltet)
+   * 3) Bestwert (myBest) für Fortschrittsanzeige
+   *
+   * Wichtiger Punkt für die Master-Detail-UI:
+   * - Die Liste muss genug Informationen haben, um pro Eintrag Fortschritt, Reward und Status zu zeigen. (Master View)
+   */
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     const uid = auth.currentUser?.uid;
 
+    const isStillValid = () => isMountedRef.current && loadSeqRef.current === seq;
+
     if (!uid) {
-      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      if (!isStillValid()) return;
       setErrorMsg("Du bist nicht eingeloggt.");
       return;
     }
 
     if (!isOnline) {
-      if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+      if (!isStillValid()) return;
       setErrorMsg("Keine Internetverbindung. Bitte verbinde dich mit dem Internet und versuche es erneut.");
       showLoadErrorToast("offline");
       return;
     }
 
-    if (isMountedRef.current && loadSeqRef.current === seq) setErrorMsg(null);
+    if (isStillValid()) setErrorMsg(null);
 
+    /**
+     * Achievement-Definitionen aus Firestore laden:
+     * - Wir sortieren serverseitig nach stepsRequired, damit die Reihenfolge stabil ist. (Server-Sortierung)
+     */
     const q = query(collection(db, "achievements"), orderBy("stepsRequired", "asc"));
     const snap = await getDocs(q);
 
@@ -177,22 +256,36 @@ export default function Erfolge() {
       ...(d.data() as any),
     }));
 
-    if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+    if (!isStillValid()) return;
     setAchievements(defs);
 
+    /**
+     * User-Daten laden:
+     * unlockedAchievementIds ist die Liste der freigeschalteten IDs.
+     * Wir speichern sie in einem Set für schnelle Abfragen. (Set Lookup)
+     */
     const user = await getUser(uid);
     const unlockedIds = Array.isArray((user as any)?.unlockedAchievementIds)
       ? ((user as any).unlockedAchievementIds as string[])
       : [];
 
-    if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+    if (!isStillValid()) return;
     setUnlocked(new Set<string>(unlockedIds));
 
+    /**
+     * Bestwert laden:
+     * Dieser Wert wird genutzt, um Fortschritt bei noch nicht freigeschalteten Erfolgen zu berechnen.
+     */
     const best = await getMyBest(uid);
-    if (!isMountedRef.current || loadSeqRef.current !== seq) return;
+
+    if (!isStillValid()) return;
     setMyBest(best);
   }, [isOnline, showLoadErrorToast]);
 
+  /**
+   * Initial Load:
+   * loading = true, einmal loadAll aufrufen, danach loading wieder aus.
+   */
   const initialLoad = useCallback(async () => {
     setLoading(true);
     try {
@@ -206,6 +299,10 @@ export default function Erfolge() {
     }
   }, [loadAll, showLoadErrorToast]);
 
+  /**
+   * Pull-to-refresh:
+   * refreshing Flag setzen, Daten neu laden, dann refreshing wieder aus.
+   */
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -219,24 +316,49 @@ export default function Erfolge() {
     }
   }, [loadAll, showLoadErrorToast]);
 
+  /**
+   * useFocusEffect:
+   * Wird jedes Mal ausgelöst, wenn der Screen in den Fokus kommt.
+   * Das ist ideal für Tabs, weil Nutzer zwischen Tabs wechseln können und
+   * die Liste dann beim Zurückkehren wieder aktuell sein soll. (Focus)
+   */
   useFocusEffect(
     useCallback(() => {
       initialLoad().catch(() => {});
     }, [initialLoad])
   );
 
+  /**
+   * UI-Model bauen:
+   * Wir mappen DB-Definitionen auf UI-Zeilen, die direkt renderbar sind.
+   * Das macht das RenderItem schlank und gut lesbar. (View Model)
+   */
   const rows: AchievementRow[] = useMemo(() => {
     const best = myBest;
 
     const mapped = achievements.map((a) => {
       const needed = Math.max(1, Number(a.stepsRequired) || 0);
+
+      // isUnlocked: entweder steht es in der User-Liste, oder best >= needed (Fallback, falls IDs fehlen).
       const isUnlocked = unlocked.has(a.id) || best >= needed;
+
+      // pct: Fortschritt 0..1 für Progressbar.
       const pct = isUnlocked ? 1 : clamp01(best / needed);
+
+      // remaining: noch fehlende Schritte, nie negativ.
       const remaining = Math.max(0, needed - best);
 
       return { ...a, isUnlocked, pct, remaining };
     });
 
+    /**
+     * Sortierung:
+     * - Freigeschaltete zuerst
+     * - Dann bei offenen Erfolgen: der mit dem höchsten Fortschritt zuerst
+     * - Danach nach stepsRequired
+     *
+     * Ergebnis: Nutzer sieht zuerst, was schon erreicht ist und was am nächsten dran ist. (Priorisierung)
+     */
     mapped.sort((x, y) => {
       if (x.isUnlocked !== y.isUnlocked) return x.isUnlocked ? -1 : 1;
       if (!x.isUnlocked && !y.isUnlocked && y.pct !== x.pct) return y.pct - x.pct;
@@ -246,6 +368,11 @@ export default function Erfolge() {
     return mapped;
   }, [achievements, unlocked, myBest]);
 
+  /**
+   * Sections:
+   * Wir nutzen SectionList, damit "Freigeschaltet" und "Nicht freigeschaltet" als Gruppen erscheinen.
+   * Das ist die Master-Ansicht in zwei logisch getrennten Blöcken. (SectionList)
+   */
   const unlockedRows = useMemo(() => rows.filter((r) => r.isUnlocked), [rows]);
   const lockedRows = useMemo(() => rows.filter((r) => !r.isUnlocked), [rows]);
 
@@ -284,20 +411,20 @@ export default function Erfolge() {
           <View>
             <View style={styles.headerSpacer} />
 
-            {/* --- NEUER HEADER MIT LOGO (passend zu Home/Profil) --- */}
+            {/* Header wie in Home/Profil */}
             <View style={styles.headerRow}>
-               <LinearGradient
-                  colors={["#5b72ff", "#8b5cf6"]}
-                  style={styles.logoContainer}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 1 }}
-               >
-                  <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
-               </LinearGradient>
-               <Text style={styles.appTitle}>StepQuest</Text>
+              <LinearGradient
+                colors={["#5b72ff", "#8b5cf6"]}
+                style={styles.logoContainer}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+              >
+                <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
+              </LinearGradient>
+              <Text style={styles.appTitle}>StepQuest</Text>
             </View>
-            {/* ---------------------------------------------------- */}
 
+            {/* Hero Card: schnelle Übersicht über alle Erfolge */}
             <LinearGradient
               colors={["#FDC700", "#FF6900"]}
               start={{ x: 0, y: 0 }}
@@ -326,9 +453,14 @@ export default function Erfolge() {
           const iconName = getIconNameForAchievement(item.id);
           const rewardName = getRewardName(item.id);
 
+          // Wir filtern unsaubere IDs weg, damit die Detailseite saubere Daten bekommt. (Sanitizing)
           const ids = (item.unlockItemIds ?? []).filter((x) => typeof x === "string" && x.trim().length > 0);
 
-          // Payload für Detail (damit es offline sofort Infos hat)
+          /**
+           * Master -> Detail Übergabe:
+           * Wir bauen ein Datenpaket, das die Detailseite sofort verwenden kann.
+           * Dadurch muss die Detailseite nicht warten, bis Firestore geladen hat. (Prefill)
+           */
           const payload = {
             id: item.id,
             title: item.title,
@@ -345,6 +477,10 @@ export default function Erfolge() {
             <TouchableOpacity
               activeOpacity={0.85}
               onPress={() => {
+                /**
+                 * Wir serialisieren (in Text umwandeln) das Objekt, weil Router-Params Strings sind. (Serialisierung)
+                 * encodeURIComponent schützt Sonderzeichen, damit der Param sicher in einer URL stehen kann. (Encoding)
+                 */
                 const data = encodeURIComponent(JSON.stringify(payload));
                 router.push({ pathname: "/(tabs)/erfolge/[id]", params: { id: item.id, data } });
               }}
@@ -423,31 +559,29 @@ const styles = StyleSheet.create({
 
   headerSpacer: { height: 60 },
 
-  // --- HEADER ROW STYLES ---
-  headerRow: { 
-    flexDirection: 'row', 
-    alignItems: 'center', 
-    marginLeft: 22, 
-    marginBottom: 20 
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginLeft: 22,
+    marginBottom: 20,
   },
   logoContainer: {
     width: 38,
     height: 38,
     borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
     marginRight: 12,
     shadowColor: "#5b72ff",
     shadowOpacity: 0.3,
     shadowRadius: 5,
-    elevation: 4
+    elevation: 4,
   },
-  appTitle: { 
-    fontSize: 28, 
-    fontWeight: "900", 
-    color: "#1e293b" 
+  appTitle: {
+    fontSize: 28,
+    fontWeight: "900",
+    color: "#1e293b",
   },
-  // -------------------------
 
   heroCard: {
     marginHorizontal: 20,

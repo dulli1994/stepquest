@@ -1,16 +1,34 @@
+import NetInfo from "@react-native-community/netinfo";
 import { Link, router } from "expo-router";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import NetInfo from "@react-native-community/netinfo";
 
+import { showToast } from "../../src/components/ToastProvider";
 import { register } from "../../src/services/auth";
 import { setUsername } from "../../src/services/db";
-import { showToast } from "../../src/components/ToastProvider";
+
+/**
+ * ============================================================================
+ * Screen: Register
+ * ============================================================================
+ * Aufgaben:
+ * - Account erstellen (Firebase Auth)
+ * - Direkt danach den Benutzernamen fest vergeben und speichern (Firestore)
+ * - Ohne Internet nicht “crashen”, sondern sauber abbrechen und erklären (Offline-Handling)
+ *
+ * Wichtige Besonderheit:
+ * - Registrierung hat 2 Schritte:
+ *   1) Auth-Account anlegen
+ *   2) Username in Firestore reservieren + im User-Dokument speichern
+ * - Schritt 1 kann schon erfolgreich sein, auch wenn Schritt 2 danach scheitert.
+ *   Dann existiert der Account, aber der Username ist noch nicht gesetzt → wir müssen das klar sagen.
+ * ============================================================================
+ */
 
 /**
  * Normalisiert einen Benutzernamen:
  * - display: getrimmt, so wie der Nutzer ihn sehen soll
- * - lower: lowercase, für Case-insensitive Vergleiche / Registry
+ * - lower: alles klein, um “Groß/Klein egal” vergleichen zu können (case-insensitive) (Case-Insensitive)
  */
 function normalizeUsername(raw: string) {
   const trimmed = raw.trim();
@@ -18,60 +36,46 @@ function normalizeUsername(raw: string) {
   return { display: trimmed, lower };
 }
 
-/**
- * Register Screen
- *
- * Anforderungen zur Offline-Fähigkeit:
- * - Bei fehlender Internetverbindung darf die App nicht abstürzen.
- * - Es soll eine benutzerfreundliche Meldung erscheinen (keine technischen Details).
- * - Die App muss offline nicht funktionsfähig sein, aber robuste Fehlerbehandlung haben.
- *
- * Zusätzlich wichtig beim Registrieren:
- * - Es gibt zwei Schritte (Auth anlegen, danach Username in Firestore reservieren).
- * - Wenn Schritt 1 erfolgreich ist, Schritt 2 aber scheitert (z. B. offline),
- *   muss die App das verständlich kommunizieren, damit der Nutzer weiß, was zu tun ist.
- */
 export default function RegisterScreen() {
-  /**
-   * Form-State
-   */
+  // --------------------------------------------------------------------------
+  // Form-State: Was der/die Nutzer:in eingibt
+  // --------------------------------------------------------------------------
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [username, setUsernameInput] = useState("");
 
-  /**
-   * UI-State: verhindert Doppelklicks und zeigt einen "busy" Zustand.
-   */
+  // --------------------------------------------------------------------------
+  // UI-State: verhindert Mehrfachklicks und zeigt “gerade beschäftigt” (busy) (Busy-State)
+  // --------------------------------------------------------------------------
   const [busy, setBusy] = useState(false);
 
-  /**
-   * Online-State:
-   * Registrieren benötigt Netzwerk (Auth + Firestore).
-   * Wir verhindern Versuche ohne Internet und geben eine freundliche Meldung aus.
-   */
+  // --------------------------------------------------------------------------
+  // Online-State: Registrierung braucht Internet (Auth + Firestore), daher blocken wir offline früh
+  // (NetInfo = Netzwerk-Info / Verbindungsstatus) (NetInfo)
+  // --------------------------------------------------------------------------
   const [isOnline, setIsOnline] = useState(true);
 
-  /**
-   * Mounted-Guard:
-   * Verhindert setState nach Unmount (z. B. bei schneller Navigation).
-   */
+  // --------------------------------------------------------------------------
+  // Mounted-Guard: verhindert setState, wenn der Screen schon weg ist (nach Navigation) (Mounted-Guard)
+  // --------------------------------------------------------------------------
   const isMountedRef = useRef(true);
 
+  // Netzwerkstatus beobachten (einmal initial + dann per Listener) (Event-Listener)
   useEffect(() => {
     isMountedRef.current = true;
 
-    // Initialen Netzwerkstatus abfragen.
     NetInfo.fetch()
       .then((state) => {
+        // Wir nehmen das beste verfügbare Signal: “internet reachable” ist oft genauer als “connected”
+        // (Fallback-Regel: wenn etwas fehlt, nutzen wir das nächste) (Fallback)
         const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
         if (isMountedRef.current) setIsOnline(online);
       })
       .catch(() => {
-        // Falls NetInfo fehlschlägt, bleiben wir konservativ bei "online".
+        // Wenn NetInfo selbst scheitert: lieber nicht hart blocken (konservativ) (Conservative Default)
         if (isMountedRef.current) setIsOnline(true);
       });
 
-    // Laufend auf Änderungen reagieren.
     const unsub = NetInfo.addEventListener((state) => {
       const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
       if (isMountedRef.current) setIsOnline(online);
@@ -84,21 +88,19 @@ export default function RegisterScreen() {
   }, []);
 
   /**
-   * Übersetzt typische Auth/Firestore/Netzwerkfehler in benutzerfreundliche Texte.
-   * Wichtig: Keine technischen Fehlermeldungen (z. B. Firebase-Details) anzeigen.
+   * Fehler-Mapping:
+   * Wir machen aus “technischen” Fehlern verständliche Toast-Texte
+   * (Fehlerübersetzung: Code -> Klartext) (Error-Mapping)
    */
   const mapRegisterErrorToToast = useCallback(
     (err: unknown, phase: "auth" | "username" | "unknown") => {
-      const e = err as { code?: string; message?: string };
-      const code = (e?.code ?? "").toLowerCase();
+      const e = err as { code?: string; message?: string; title?: string };
+      const code = String(e?.code ?? "").toLowerCase();
+      const msg = String(e?.message ?? "").toLowerCase();
 
-      // Netzwerk/Offline/Timeout typische Codes.
-      if (
-        code.includes("network") ||
-        code.includes("unavailable") ||
-        code.includes("timeout") ||
-        code.includes("deadline")
-      ) {
+      // 1) Netzwerk/Offline/Timeout: egal ob Auth oder Firestore, der Tipp bleibt gleich
+      // (typische Netzwerkfehler) (Network Errors)
+      if (code.includes("network") || msg.includes("network") || code.includes("unavailable") || code.includes("deadline")) {
         return {
           type: "info" as const,
           title: "Keine Internetverbindung",
@@ -106,7 +108,7 @@ export default function RegisterScreen() {
         };
       }
 
-      // Auth: E-Mail bereits verwendet.
+      // 2) Auth-spezifisch
       if (code.includes("auth/email-already-in-use")) {
         return {
           type: "error" as const,
@@ -114,8 +116,6 @@ export default function RegisterScreen() {
           message: "Zu dieser E-Mail-Adresse existiert bereits ein Konto.",
         };
       }
-
-      // Auth: ungültige E-Mail.
       if (code.includes("auth/invalid-email")) {
         return {
           type: "error" as const,
@@ -123,8 +123,6 @@ export default function RegisterScreen() {
           message: "Bitte überprüfe die E-Mail-Adresse.",
         };
       }
-
-      // Auth: zu schwaches Passwort.
       if (code.includes("auth/weak-password")) {
         return {
           type: "error" as const,
@@ -133,17 +131,36 @@ export default function RegisterScreen() {
         };
       }
 
-      // Username-Reservation / Firestore: Name belegt.
-      // Je nach Implementierung kann hier "already-exists", "failed-precondition" oder ein eigener Code kommen.
-      if (phase === "username" && (code.includes("already-exists") || code.includes("failed-precondition"))) {
+      // 3) Username-Reservierung:
+      // Je nach Implementierung kommt hier ein Firestore-Code oder ein “normaler” Error.
+      // Wir behandeln beides verständlich (Name belegt / später erneut) (Reservation)
+      if (phase === "username") {
+        // Wenn setUsername(...) bei euch schon {title,message} wirft, nehmen wir das direkt
+        if (typeof (e as any)?.title === "string" && typeof (e as any)?.message === "string") {
+          return {
+            type: "error" as const,
+            title: (e as any).title,
+            message: (e as any).message,
+          };
+        }
+
+        if (code.includes("already-exists") || code.includes("failed-precondition")) {
+          return {
+            type: "error" as const,
+            title: "Benutzername belegt",
+            message: "Bitte wähle einen anderen Benutzernamen.",
+          };
+        }
+
         return {
           type: "error" as const,
-          title: "Benutzername belegt",
-          message: "Bitte wähle einen anderen Benutzernamen.",
+          title: "Benutzername konnte nicht gespeichert werden",
+          message:
+            "Dein Account wurde erstellt, aber der Benutzername konnte gerade nicht gespeichert werden. Bitte versuche es erneut, sobald du stabiles Internet hast.",
         };
       }
 
-      // Berechtigungen (Rules).
+      // 4) Berechtigungen
       if (code.includes("permission-denied")) {
         return {
           type: "error" as const,
@@ -152,15 +169,7 @@ export default function RegisterScreen() {
         };
       }
 
-      // Fallback: je nach Phase leicht unterschiedliche, aber verständliche Texte.
-      if (phase === "username") {
-        return {
-          type: "error" as const,
-          title: "Benutzername konnte nicht gespeichert werden",
-          message: "Bitte versuche es erneut, sobald du eine stabile Internetverbindung hast.",
-        };
-      }
-
+      // 5) Fallback
       if (phase === "auth") {
         return {
           type: "error" as const,
@@ -179,8 +188,9 @@ export default function RegisterScreen() {
   );
 
   /**
-   * Validiert Benutzernamen und gibt bei Fehlern einen Toast aus.
-   * Returns: true, wenn ok; sonst false.
+   * Username-Check:
+   * Wir prüfen ein paar Regeln direkt im Screen, damit wir nicht mit ungültigen Daten ans Backend gehen
+   * (Vorprüfung im Client) (Client Validation)
    */
   const validateUsername = useCallback((raw: string) => {
     const { display, lower } = normalizeUsername(raw);
@@ -200,7 +210,8 @@ export default function RegisterScreen() {
       return { ok: false as const };
     }
 
-    // Erlaubt: Buchstaben/Zahlen . _ -
+    // Erlaubt: Buchstaben/Zahlen sowie . _ -
+    // (Regex = Musterprüfung) (Regular Expression)
     if (!/^[a-z0-9._-]+$/i.test(display)) {
       showToast({
         type: "info",
@@ -214,8 +225,8 @@ export default function RegisterScreen() {
   }, []);
 
   /**
-   * Validiert E-Mail/Passwort und gibt bei Fehlern einen Toast aus.
-   * Returns: true, wenn ok; sonst false.
+   * E-Mail/Passwort-Check:
+   * Minimale Regeln, um offensichtliche Fehler früh abzufangen (Vorprüfung) (Client Validation)
    */
   const validateCredentials = useCallback((rawEmail: string, rawPassword: string) => {
     const cleanEmail = rawEmail.trim();
@@ -235,17 +246,17 @@ export default function RegisterScreen() {
 
   /**
    * Registrierung:
-   * 1) Firebase Auth User erstellen
-   * 2) Username in Firestore reservieren + im users/{uid} speichern
+   * 1) Auth-Account erstellen
+   * 2) Username eindeutig “fest vergeben” und beim User speichern (Reservation) (Reservation)
    *
-   * Fehlerfälle:
-   * - Offline: direkt abbrechen mit Toast
-   * - Auth OK, Username fail: Toast mit konkretem Hinweis, dass der Nutzer erneut versuchen soll
+   * Wichtig:
+   * - Wenn Schritt 1 klappt und Schritt 2 scheitert, sagen wir klar:
+   *   “Account existiert bereits – Username später nochmal setzen.”
    */
   const onRegister = useCallback(async () => {
     if (busy) return;
 
-    // Offline-Check: Registrierung benötigt Netzwerk.
+    // Offline-Check: Ohne Internet ist Registrierung sinnlos → freundlich abbrechen (Early Return)
     if (!isOnline) {
       showToast({
         type: "info",
@@ -264,7 +275,7 @@ export default function RegisterScreen() {
     try {
       setBusy(true);
 
-      // Schritt 1: Auth User erstellen.
+      // Schritt 1: Auth erstellen
       let user: { uid: string };
       try {
         user = await register(credRes.email, credRes.password);
@@ -273,29 +284,23 @@ export default function RegisterScreen() {
         return;
       }
 
-      // Schritt 2: Username reservieren und im user-Dokument speichern.
+      // Schritt 2: Username reservieren
       try {
         await setUsername(user.uid, usernameRes.display);
       } catch (err) {
-        // Wichtig: Der Account existiert bereits, aber der Username ist nicht gesetzt.
-        // Wir kommunizieren das klar, damit der Nutzer weiß, dass er es später erneut versuchen soll.
+        // Hier ist der Account schon da, aber Username evtl. noch nicht gespeichert → klar kommunizieren
         showToast(mapRegisterErrorToToast(err, "username"));
         return;
       }
 
-      // Navigation: RootLayout übernimmt das Auth-Gating,
-      // aber wir navigieren zusätzlich direkt für eine schnellere UX.
+      // Erfolgreich → in die App
       router.replace("/(tabs)/home");
     } finally {
       if (isMountedRef.current) setBusy(false);
     }
   }, [busy, isOnline, username, email, password, validateUsername, validateCredentials, mapRegisterErrorToToast]);
 
-  /**
-   * UI:
-   * - Button wird deaktiviert, wenn busy oder offline
-   * - Button-Label passt sich an (busy/offline)
-   */
+  // Button-Status (deaktiviert bei busy/offline) (UI-Feedback)
   const buttonDisabled = busy || !isOnline;
   const buttonLabel = busy ? "Bitte warten..." : !isOnline ? "Offline" : "Registrieren";
 
@@ -311,6 +316,7 @@ export default function RegisterScreen() {
         autoCorrect={false}
         value={username}
         editable={!busy}
+        // Wir entfernen Leerzeichen direkt, weil sie laut Regel nicht erlaubt sind (Sanitizing) (Sanitizing)
         onChangeText={(t) => setUsernameInput(t.replace(/\s+/g, ""))}
         returnKeyType="next"
         accessibilityLabel="Benutzername Eingabefeld"

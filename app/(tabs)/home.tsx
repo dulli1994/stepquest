@@ -1,10 +1,3 @@
-import { Ionicons } from "@expo/vector-icons";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import NetInfo from "@react-native-community/netinfo";
-import { LinearGradient } from "expo-linear-gradient";
-import * as Location from "expo-location";
-import { useFocusEffect } from "expo-router";
-import { Pedometer } from "expo-sensors";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -17,6 +10,14 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+
+import { Ionicons } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import NetInfo from "@react-native-community/netinfo";
+import { LinearGradient } from "expo-linear-gradient";
+import * as Location from "expo-location";
+import { useFocusEffect } from "expo-router";
+import { Pedometer } from "expo-sensors";
 
 import { useToast } from "../../src/components/ToastProvider";
 import { unlockAchievementsIfNeeded } from "../../src/services/achievements";
@@ -31,7 +32,11 @@ import { playDailyGoalReachedFeedback } from "../../src/services/feedback";
 import { auth } from "../../src/services/firebase";
 
 /**
- * Lokale Cache Keys (Offline-freundlich)
+ * ============================================================================
+ * Lokale Storage Keys (Offline-freundlich)
+ * ============================================================================
+ * Wir speichern den Tages-Key + Schritte lokal, damit die Anzeige auch ohne Internet
+ * stabil bleibt und nach App-Neustart weiterläuft. (Persistenz)
  */
 const STORAGE_DAY_KEY = "stepquest.today.dayKey";
 const STORAGE_STEPS_KEY = "stepquest.today.steps";
@@ -41,18 +46,46 @@ const STORAGE_GPS_ENABLED_KEY = "stepquest.settings.gpsEnabled";
 const STORAGE_PEDOMETER_ENABLED_KEY = "stepquest.settings.pedometerEnabled";
 
 /**
- * Haversine-Distanz in KM
+ * ============================================================================
+ * Timing / Sync-Konfiguration
+ * ============================================================================
+ */
+const SYNC_INTERVAL_MS = 30_000;
+const SYNC_MIN_STEP_DELTA = 300;
+const POLL_INTERVAL_MS = 2_000;
+
+/**
+ * ============================================================================
+ * Typen
+ * ============================================================================
+ */
+type GpsData = {
+  speed: number; // km/h
+  distance: number; // km
+  accuracy: number; // m
+};
+
+type LatLon = { lat: number; lon: number };
+
+/**
+ * ============================================================================
+ * Mathe / Datum Helpers
+ * ============================================================================
+ */
+
+/**
+ * Berechnet die Distanz zwischen zwei GPS-Koordinaten in Kilometern.
+ * Das ist eine Näherungsformel für Entfernungen auf einer Kugeloberfläche. (Haversine)
  */
 function getDistanceFromLatLonInKm(lat1: number, lon1: number, lat2: number, lon2: number) {
-  const R = 6371; // Erdradius km
+  const R = 6371; // Erdradius in km
   const dLat = deg2rad(lat2 - lat1);
   const dLon = deg2rad(lon2 - lon1);
+
   const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(deg2rad(lat1)) *
-      Math.cos(deg2rad(lat2)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(deg2rad(lat1)) * Math.cos(deg2rad(lat2)) * Math.sin(dLon / 2) ** 2;
+
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
 }
@@ -61,6 +94,10 @@ function deg2rad(deg: number) {
   return deg * (Math.PI / 180);
 }
 
+/**
+ * Liefert einen stabilen Key für den aktuellen Tag (YYYY-MM-DD),
+ * damit wir lokal pro Tag speichern können.
+ */
 function getDayKey(d: Date) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -89,84 +126,576 @@ function clamp(n: number, min: number, max: number) {
   return Math.max(min, Math.min(max, n));
 }
 
+/**
+ * ============================================================================
+ * Screen: Home
+ * ============================================================================
+ * Hauptaufgaben:
+ * - Schritte zählen über den Bewegungssensor (Schrittzähler). (Pedometer)
+ * - Optional: GPS-Training starten und Distanz/Geschwindigkeit messen. (GPS)
+ * - Offline-first: Schritte/Tag lokal speichern und später mit Backend synchronisieren.
+ * - Feedback bei Ziel-Erreichung: Sound + Vibration auslösen. (Haptik)
+ */
 export default function Home() {
   const { showToast } = useToast();
 
+  /**
+   * ==========================================================================
+   * UI / App State
+   * ==========================================================================
+   */
   const [isOnline, setIsOnline] = useState(true);
+
   const [gpsEnabled, setGpsEnabled] = useState(true);
   const [pedometerEnabled, setPedometerEnabled] = useState(true);
 
   const [steps, setSteps] = useState(0);
-  const [showBatteryHint, setShowBatteryHint] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [goal, setGoal] = useState(10_000);
 
-  const [isTracking, setIsTracking] = useState(false);
-  const [gpsData, setGpsData] = useState<{ speed: number; distance: number; accuracy: number } | null>(null);
-
-  const gpsSubscriptionRef = useRef<Location.LocationSubscription | null>(null);
-  const lastLocationRef = useRef<{ lat: number; lon: number } | null>(null);
-  const totalDistanceRef = useRef(0);
+  const [streakDays, setStreakDays] = useState(0);
 
   const [weeklySteps, setWeeklySteps] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
   const [weeklyHeights, setWeeklyHeights] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
   const [weekLabels, setWeekLabels] = useState<string[]>(getLast7DaysLabels());
   const [selectedBarIndex, setSelectedBarIndex] = useState<number | null>(null);
 
-  const [streakDays, setStreakDays] = useState(0);
-  const [goal, setGoal] = useState(10000);
+  const [showBatteryHint, setShowBatteryHint] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const goalRef = useRef(10000);
+  /**
+   * ==========================================================================
+   * GPS Training State
+   * ==========================================================================
+   */
+  const [isTracking, setIsTracking] = useState(false);
+  const [gpsData, setGpsData] = useState<GpsData | null>(null);
+
+  /**
+   * ==========================================================================
+   * Refs: stabile Werte ohne Re-Renders
+   * ==========================================================================
+   * Refs werden genutzt, um häufig aktualisierte Werte zu halten, ohne bei jedem
+   * Sensor-Event einen Render auszulösen. (Ref)
+   */
+  const goalRef = useRef(10_000);
   const goalReadyRef = useRef(false);
 
   const stepsRef = useRef(0);
+
   const dayKeyRef = useRef<string>(getDayKey(new Date()));
   const startOfDayRef = useRef<Date>(getStartOfDay(new Date()));
 
+  /**
+   * Pedometer: Subscription-Handle + Sensor-Zwischenstände
+   */
   const pedometerSubRef = useRef<{ remove: () => void } | null>(null);
-  const pollingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  /**
+   * Pedometer liefert in watchStepCount typischerweise einen "laufenden Zähler" ab Start der Subscription:
+   * - result.steps steigt bei jedem Callback weiter an
+   * - Wir rechnen daraus nur die Differenz zum letzten Callback, um zu den Tages-Schritten zu addieren. (Delta)
+   */
   const lastSensorStepsRef = useRef<number | null>(null);
-  const lastAnyUpdateMsRef = useRef<number>(Date.now());
-  const lastSystemStepsRef = useRef<number | null>(null);
-  const lastSystemChangedMsRef = useRef<number>(0);
+
+  /**
+   * Timer, um Tagwechsel (Mitternacht) zuverlässig zu erkennen, auch wenn keine Schritte passieren.
+   */
+  const pollingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  /**
+   * Backend Sync: wir merken uns, wann und was zuletzt synchronisiert wurde,
+   * um unnötige Requests zu vermeiden. (Drosselung)
+   */
   const lastSyncedStepsRef = useRef(0);
   const lastSyncAtMsRef = useRef(0);
+
+  /**
+   * Offline Toast Drosselung, damit bei schlechtem Netz nicht jede Aktion toastet.
+   */
   const lastOfflineToastMsRef = useRef(0);
 
-  const SYNC_INTERVAL_MS = 30_000;
-  const SYNC_MIN_STEP_DELTA = 300;
-  const POLL_INTERVAL_MS = 2_000;
+  /**
+   * GPS: Subscription + Distanz-Akkumulator
+   */
+  const gpsSubscriptionRef = useRef<Location.LocationSubscription | null>(null);
+  const lastLocationRef = useRef<LatLon | null>(null);
+  const totalDistanceRef = useRef(0);
 
+  /**
+   * ==========================================================================
+   * Derived UI Values
+   * ==========================================================================
+   */
   const progress = useMemo(() => Math.min(steps / Math.max(1, goal), 1), [steps, goal]);
 
-  const totalWeeklySteps = weeklySteps.reduce((acc, curr) => acc + curr, 0);
-  const totalWeeklyKm = (totalWeeklySteps * 0.00075).toFixed(1).replace(".", ",");
+  const totalWeeklySteps = useMemo(() => weeklySteps.reduce((acc, curr) => acc + curr, 0), [weeklySteps]);
 
+  /**
+   * Grobe Umrechnung Schritte -> km, abhängig von Schrittlänge (hier pauschal).
+   * Das ist eine Näherung und nicht GPS-genau. (Heuristik)
+   */
+  const totalWeeklyKm = useMemo(
+    () => (totalWeeklySteps * 0.00075).toFixed(1).replace(".", ","),
+    [totalWeeklySteps]
+  );
+
+  /**
+   * ==========================================================================
+   * Local Settings (GPS / Pedometer Toggles)
+   * ==========================================================================
+   */
   const loadLocalSettings = useCallback(async () => {
     try {
       const [gpsRaw, pedoRaw] = await Promise.all([
         AsyncStorage.getItem(STORAGE_GPS_ENABLED_KEY),
         AsyncStorage.getItem(STORAGE_PEDOMETER_ENABLED_KEY),
       ]);
+
+      // Default: aktiviert, wenn Key nicht existiert.
       const gps = gpsRaw == null ? true : gpsRaw === "true";
       const pedo = pedoRaw == null ? true : pedoRaw === "true";
+
       setGpsEnabled(gps);
       setPedometerEnabled(pedo);
     } catch {
+      // Best effort: falls Storage nicht erreichbar ist, behalten wir Standardwerte bei.
       setGpsEnabled(true);
       setPedometerEnabled(true);
     }
   }, []);
 
+  /**
+   * Zeigt Offline-Infos gedrosselt, damit es nicht nervt. (Drosselung)
+   */
   const maybeShowOfflineToast = useCallback(
     (message: string) => {
       const now = Date.now();
       if (now - lastOfflineToastMsRef.current < 10_000) return;
+
       lastOfflineToastMsRef.current = now;
       showToast({ type: "info", title: "Keine Internetverbindung", message });
     },
     [showToast]
   );
 
+  /**
+   * ==========================================================================
+   * Netzwerkstatus (NetInfo)
+   * ==========================================================================
+   * isInternetReachable kann undefined sein, daher Fallback auf isConnected.
+   */
+  useEffect(() => {
+    let alive = true;
+
+    NetInfo.fetch()
+      .then((state) => {
+        if (!alive) return;
+        setIsOnline((state.isInternetReachable ?? state.isConnected ?? true) === true);
+      })
+      .catch(() => {});
+
+    const unsub = NetInfo.addEventListener((state) => {
+      if (!alive) return;
+      setIsOnline((state.isInternetReachable ?? state.isConnected ?? true) === true);
+    });
+
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, []);
+
+  /**
+   * ==========================================================================
+   * Goal / Streak / Weekly Data
+   * ==========================================================================
+   */
+
+  /**
+   * Lädt das Tagesziel:
+   * - Erst Cache, damit UI schnell ist (dauerhafte Speicherung). (Persistenz)
+   * - Wenn online: aus Backend holen und Cache aktualisieren.
+   */
+  const loadGoal = useCallback(async (): Promise<number> => {
+    const uid = auth.currentUser?.uid;
+
+    if (!uid) {
+      goalReadyRef.current = false;
+      goalRef.current = 10_000;
+      setGoal(10_000);
+      return 10_000;
+    }
+
+    // 1) Cache lesen (schnell, offline-freundlich).
+    try {
+      const cached = await AsyncStorage.getItem(STORAGE_GOAL_KEY);
+      if (cached) {
+        const n = Number(cached);
+        if (Number.isFinite(n)) {
+          const clamped = clamp(Math.round(n), 100, 50_000);
+          goalRef.current = clamped;
+          setGoal(clamped);
+          goalReadyRef.current = true;
+        }
+      }
+    } catch {
+      // Cache ist optional; bei Fehler machen wir mit Defaults weiter.
+    }
+
+    // 2) Offline: nur Cache/Default verwenden.
+    if (!isOnline) {
+      goalReadyRef.current = true;
+      return goalRef.current;
+    }
+
+    // 3) Online: Backend lesen, UI aktualisieren, Cache schreiben.
+    try {
+      const gRaw = await getDailyGoal(uid);
+      const g = clamp(Math.round(gRaw), 100, 50_000);
+
+      goalRef.current = g;
+      setGoal(g);
+      goalReadyRef.current = true;
+
+      AsyncStorage.setItem(STORAGE_GOAL_KEY, String(g)).catch(() => {});
+      return g;
+    } catch {
+      goalReadyRef.current = true;
+      return goalRef.current;
+    }
+  }, [isOnline]);
+
+  const loadStreak = useCallback(async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid || !isOnline) return;
+
+    try {
+      const s = await getCurrentStreak(uid);
+      setStreakDays(s);
+    } catch {
+      // Best effort: Streak ist nice-to-have.
+    }
+  }, [isOnline]);
+
+  const loadWeeklyData = useCallback(
+    async (goalForCalc = goalRef.current) => {
+      const uid = auth.currentUser?.uid;
+      if (!uid || !isOnline) return;
+
+      try {
+        const data = await getWeeklySteps(uid);
+        setWeeklySteps(data);
+
+        // Prozenthöhen für Balken (0..100), bezogen auf das Ziel.
+        const mappedHeights = data.map((s: number) => {
+          const p = (s / Math.max(1, goalForCalc)) * 100;
+          return p > 100 ? 100 : p;
+        });
+
+        setWeeklyHeights(mappedHeights);
+        setWeekLabels(getLast7DaysLabels());
+      } catch {
+        // Best effort.
+      }
+    },
+    [isOnline]
+  );
+
+  /**
+   * ==========================================================================
+   * Backend Sync (Steps)
+   * ==========================================================================
+   * Wir synchronisieren nicht bei jedem Schritt, sondern:
+   * - mindestens alle SYNC_INTERVAL_MS
+   * - oder wenn genügend neue Schritte hinzugekommen sind (SYNC_MIN_STEP_DELTA)
+   * Das spart Akku und Netzlast. (Drosselung)
+   */
+  const syncBackendIfNeeded = useCallback(
+    async (currentSteps: number, force = false) => {
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
+
+      if (!isOnline) {
+        maybeShowOfflineToast("Deine Schritte werden lokal gespeichert.");
+        return;
+      }
+
+      const nowMs = Date.now();
+      const msSinceLast = nowMs - lastSyncAtMsRef.current;
+      const stepDelta = currentSteps - lastSyncedStepsRef.current;
+
+      const shouldSync = force || msSinceLast >= SYNC_INTERVAL_MS || stepDelta >= SYNC_MIN_STEP_DELTA;
+      if (!shouldSync) return;
+
+      try {
+        /**
+         * Wir schreiben die Schritte ins Backend und prüfen dabei,
+         * ob das Tagesziel gerade erstmals erreicht wurde.
+         */
+        if (goalReadyRef.current) {
+          const res = await upsertDailyStepsAndDetectGoal(uid, currentSteps, goalRef.current);
+
+          if (res.goalJustReached) {
+            /**
+             * Feedback für Ziel-Erreichung:
+             * - Sound + Vibration (fühlbares Feedback) (Haptik)
+             * - Das ist ein "Aktor" (Ausgabe) im Gegensatz zu Sensoren (Eingabe).
+             */
+            await playDailyGoalReachedFeedback();
+
+            await AsyncStorage.setItem("stepquest.buddy_reward_pending", "true");
+
+            showToast({
+              type: "success",
+              title: "Tagesziel erreicht",
+              message: `Du hast ${goalRef.current} Schritte geschafft.`,
+            });
+          }
+        }
+
+        // Highscore und Achievements best effort aktualisieren.
+        await updateHighscoreIfBetter(uid, currentSteps);
+
+        const ach = await unlockAchievementsIfNeeded(uid, currentSteps);
+        if (ach.unlocked.length > 0) {
+          const names =
+            (ach as any).unlockedTitles && Array.isArray((ach as any).unlockedTitles)
+              ? (ach as any).unlockedTitles
+              : ach.unlocked;
+
+          showToast({ type: "success", title: "Erfolg freigeschaltet", message: names.join(" · ") });
+        }
+
+        lastSyncAtMsRef.current = nowMs;
+        lastSyncedStepsRef.current = currentSteps;
+
+        // UI-Daten nachziehen.
+        loadWeeklyData(goalRef.current).catch(() => {});
+        loadStreak().catch(() => {});
+      } catch {
+        // Best effort: Sync soll die App nicht blockieren.
+      }
+    },
+    [isOnline, loadStreak, loadWeeklyData, maybeShowOfflineToast, showToast]
+  );
+
+  /**
+   * Setzt Schritte in State + Ref und speichert lokal.
+   * Optional: Backend sofort synchronisieren.
+   */
+  const setStepsAndPersist = useCallback(
+    (nextSteps: number, opts?: { forceSync?: boolean }) => {
+      const prev = stepsRef.current;
+      const g = goalRef.current;
+
+      setSteps(nextSteps);
+      stepsRef.current = nextSteps;
+
+      // Lokal speichern, damit wir offline/bei Neustart weiterzählen können. (Persistenz)
+      Promise.all([
+        AsyncStorage.setItem(STORAGE_DAY_KEY, dayKeyRef.current),
+        AsyncStorage.setItem(STORAGE_STEPS_KEY, String(nextSteps)),
+      ]).catch(() => {});
+
+      const uid = auth.currentUser?.uid;
+
+      // Wenn das Ziel genau jetzt überschritten wird, syncen wir sofort.
+      const goalCrossed = Boolean(uid && goalReadyRef.current && prev < g && nextSteps >= g);
+      const force = Boolean(opts?.forceSync || goalCrossed);
+
+      syncBackendIfNeeded(nextSteps, force).catch(() => {});
+    },
+    [syncBackendIfNeeded]
+  );
+
+  /**
+   * Lädt heutige Schritte aus dem lokalen Storage.
+   * Wenn der gespeicherte Tag nicht "heute" ist, setzen wir auf 0 zurück.
+   */
+  const loadTodayFromStorage = useCallback(async () => {
+    const todayKey = getDayKey(new Date());
+
+    dayKeyRef.current = todayKey;
+    startOfDayRef.current = getStartOfDay(new Date());
+
+    const [storedDayKey, storedSteps] = await Promise.all([
+      AsyncStorage.getItem(STORAGE_DAY_KEY),
+      AsyncStorage.getItem(STORAGE_STEPS_KEY),
+    ]);
+
+    if (storedDayKey === todayKey && storedSteps) {
+      const parsed = Number(storedSteps);
+      if (Number.isFinite(parsed)) {
+        setSteps(parsed);
+        stepsRef.current = parsed;
+        return;
+      }
+    }
+
+    setSteps(0);
+    stepsRef.current = 0;
+
+    await Promise.all([
+      AsyncStorage.setItem(STORAGE_DAY_KEY, todayKey),
+      AsyncStorage.setItem(STORAGE_STEPS_KEY, "0"),
+    ]);
+  }, []);
+
+  /**
+   * Prüft, ob wir in einen neuen Kalendertag gewechselt sind.
+   * Das läuft per Timer, damit es auch ohne Schritt-Events passiert.
+   */
+  const checkMidnightResetIfNeeded = useCallback(async () => {
+    const nowKey = getDayKey(new Date());
+    if (nowKey === dayKeyRef.current) return;
+
+    dayKeyRef.current = nowKey;
+    startOfDayRef.current = getStartOfDay(new Date());
+
+    // Pedometer-Zwischenstand zurücksetzen, damit Delta-Berechnung wieder stimmt.
+    lastSensorStepsRef.current = null;
+
+    setStepsAndPersist(0, { forceSync: true });
+
+    const g = await loadGoal();
+    loadWeeklyData(g).catch(() => {});
+    loadStreak().catch(() => {});
+  }, [loadGoal, loadStreak, loadWeeklyData, setStepsAndPersist]);
+
+  /**
+   * ==========================================================================
+   * Sensor: Schrittzähler (Pedometer)
+   * ==========================================================================
+   */
+
+  /**
+   * Stoppt Sensor-Subscriptions + Timer sauber.
+   * Das verhindert Memory-Leaks (nicht aufgeräumte Listener). (Leak)
+   */
+  const stopSensors = useCallback(() => {
+    pedometerSubRef.current?.remove();
+    pedometerSubRef.current = null;
+
+    if (pollingTimerRef.current) {
+      clearInterval(pollingTimerRef.current);
+      pollingTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Startet den Pedometer Listener.
+   *
+   * Wie der Schrittzähler hier funktioniert:
+   * - Pedometer.watchStepCount liefert in jedem Callback result.steps.
+   * - result.steps ist ein fortlaufender Wert seit Start dieser Subscription.
+   * - Wir speichern den letzten Sensorstand und addieren nur die Differenz zum Tageszähler. (Delta)
+   *
+   * Warum Delta:
+   * - So können wir Tages-Schritte zählen, obwohl der Sensor intern "seit Subscription" zählt.
+   */
+  const startWatchStepCount = useCallback(async () => {
+    pedometerSubRef.current?.remove();
+
+    pedometerSubRef.current = Pedometer.watchStepCount((result) => {
+      // Beim allerersten Event speichern wir nur den Basiswert, damit Delta ab dann stimmt.
+      if (lastSensorStepsRef.current === null) {
+        lastSensorStepsRef.current = result.steps;
+        return;
+      }
+
+      const delta = result.steps - lastSensorStepsRef.current;
+      lastSensorStepsRef.current = result.steps;
+
+      // Schutz vor Ausreißern:
+      // - delta <= 0 kann passieren, wenn der Sensor neu startet oder Events doppelt kommen.
+      // - sehr große Werte sind meist fehlerhafte Sprünge.
+      if (delta <= 0 || delta > 5000) return;
+
+      const next = stepsRef.current + delta;
+      setStepsAndPersist(next);
+    });
+  }, [setStepsAndPersist]);
+
+  /**
+   * Prüft Geräte-Unterstützung + fragt Motion/Fitness Berechtigung an.
+   *
+   * Was hier passiert:
+   * - isAvailableAsync: Device kann den Schrittzähler liefern (Hardware/OS Support).
+   * - requestPermissionsAsync: OS fragt den Nutzer nach Zugriff auf Bewegungsdaten.
+   */
+  const ensurePedometerPermission = useCallback(async () => {
+    const available = await Pedometer.isAvailableAsync();
+    if (!available) {
+      showToast({
+        type: "info",
+        title: "Schrittzähler nicht verfügbar",
+        message: "Dein Gerät unterstützt keinen Schrittzähler.",
+      });
+      return false;
+    }
+
+    const perm = await Pedometer.requestPermissionsAsync();
+    if (!perm.granted) {
+      showToast({
+        type: "info",
+        title: "Berechtigung fehlt",
+        message: "Erlaube den Zugriff auf Bewegungsdaten in den Systemeinstellungen.",
+      });
+      return false;
+    }
+
+    return true;
+  }, [showToast]);
+
+  /**
+   * Startet (oder re-startet) den Schrittzähler und den Mitternachts-Check.
+   */
+  const start = useCallback(async () => {
+    if (!pedometerEnabled) {
+      showToast({
+        type: "info",
+        title: "Schrittzähler deaktiviert",
+        message: "Aktiviere den Schrittzähler im Profil, um Schritte automatisch zu erfassen.",
+      });
+      stopSensors();
+      return;
+    }
+
+    const ok = await ensurePedometerPermission();
+    if (!ok) return;
+
+    await startWatchStepCount();
+
+    if (pollingTimerRef.current) clearInterval(pollingTimerRef.current);
+
+    pollingTimerRef.current = setInterval(() => {
+      checkMidnightResetIfNeeded().catch(() => {});
+    }, POLL_INTERVAL_MS);
+  }, [
+    checkMidnightResetIfNeeded,
+    ensurePedometerPermission,
+    pedometerEnabled,
+    showToast,
+    startWatchStepCount,
+    stopSensors,
+  ]);
+
+  /**
+   * ==========================================================================
+   * Sensor: GPS (Location)
+   * ==========================================================================
+   */
+
+  /**
+   * Startet GPS-Tracking:
+   * - fragt Standortberechtigung (Foreground) an
+   * - startet watchPositionAsync und berechnet Distanz + Geschwindigkeit
+   *
+   * Wie GPS hier "eingebunden" ist:
+   * - Location.watchPositionAsync liefert fortlaufend Koordinaten.
+   * - Wir vergleichen die neue Position mit der letzten Position und addieren die Distanz. (Akkumulator)
+   * - speed kommt oft in m/s und wird auf km/h umgerechnet.
+   */
   const startGpsTracking = useCallback(async () => {
     if (isTracking) return;
 
@@ -185,6 +714,7 @@ export default function Home() {
       return;
     }
 
+    // Reset für neuen Trainingslauf.
     totalDistanceRef.current = 0;
     lastLocationRef.current = null;
     setGpsData(null);
@@ -193,6 +723,11 @@ export default function Home() {
     try {
       const sub = await Location.watchPositionAsync(
         {
+          /**
+           * accuracy: gewünschte Genauigkeit (höher = meist mehr Akkuverbrauch).
+           * timeInterval: Mindestzeit zwischen Updates in ms.
+           * distanceInterval: Mindeststrecke zwischen Updates in Metern.
+           */
           accuracy: Location.Accuracy.High,
           timeInterval: 1000,
           distanceInterval: 2,
@@ -200,25 +735,37 @@ export default function Home() {
         (location) => {
           const { latitude, longitude, speed, accuracy } = location.coords;
 
+          // Distanz berechnen nur, wenn wir eine vorherige Position haben.
           if (lastLocationRef.current) {
-            const dist = getDistanceFromLatLonInKm(
+            const distKm = getDistanceFromLatLonInKm(
               lastLocationRef.current.lat,
               lastLocationRef.current.lon,
               latitude,
               longitude
             );
-            if (dist > 0.002 && dist < 0.5) {
-              totalDistanceRef.current += dist;
+
+            /**
+             * Filter gegen GPS-Rauschen:
+             * - Sehr kleine Sprünge sind oft Messfehler (z. B. im Stand).
+             * - Sehr große Sprünge sind oft GPS-Glitches.
+             * Dadurch vermeiden wir falsche Distanz-Spikes. (Rauschen)
+             */
+            if (distKm > 0.002 && distKm < 0.5) {
+              totalDistanceRef.current += distKm;
             }
           }
+
           lastLocationRef.current = { lat: latitude, lon: longitude };
+
           setGpsData({
+            // speed ist oft m/s, Umrechnung: * 3.6 -> km/h
             speed: speed && speed > 0 ? speed * 3.6 : 0,
             distance: totalDistanceRef.current,
             accuracy: accuracy || 0,
           });
         }
       );
+
       gpsSubscriptionRef.current = sub;
     } catch {
       Alert.alert("GPS", "GPS konnte nicht gestartet werden.");
@@ -227,269 +774,29 @@ export default function Home() {
     }
   }, [gpsEnabled, isTracking, showToast]);
 
+  /**
+   * Stoppt GPS-Tracking sauber:
+   * - Subscription entfernen
+   * - lokale Refs zurücksetzen
+   */
   const stopGpsTracking = useCallback(() => {
     if (gpsSubscriptionRef.current) {
       gpsSubscriptionRef.current.remove();
       gpsSubscriptionRef.current = null;
     }
+
     setIsTracking(false);
     setGpsData(null);
+
     lastLocationRef.current = null;
     totalDistanceRef.current = 0;
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    NetInfo.fetch()
-      .then((state) => {
-        if (!alive) return;
-        setIsOnline((state.isInternetReachable ?? state.isConnected ?? true) === true);
-      })
-      .catch(() => {});
-    const unsub = NetInfo.addEventListener((state) => {
-      if (!alive) return;
-      setIsOnline((state.isInternetReachable ?? state.isConnected ?? true) === true);
-    });
-    return () => {
-      alive = false;
-      unsub();
-    };
-  }, []);
-
-  const loadGoal = useCallback(
-    async (): Promise<number> => {
-      const uid = auth.currentUser?.uid;
-      if (!uid) {
-        goalReadyRef.current = false;
-        goalRef.current = 10000;
-        setGoal(10000);
-        return 10000;
-      }
-      try {
-        const cached = await AsyncStorage.getItem(STORAGE_GOAL_KEY);
-        if (cached) {
-          const n = Number(cached);
-          if (Number.isFinite(n)) {
-            const clamped = clamp(Math.round(n), 100, 50000);
-            goalRef.current = clamped;
-            setGoal(clamped);
-            goalReadyRef.current = true;
-          }
-        }
-      } catch {}
-      if (!isOnline) {
-        goalReadyRef.current = true;
-        return goalRef.current;
-      }
-      try {
-        const gRaw = await getDailyGoal(uid);
-        const g = clamp(Math.round(gRaw), 100, 50000);
-        goalRef.current = g;
-        setGoal(g);
-        goalReadyRef.current = true;
-        AsyncStorage.setItem(STORAGE_GOAL_KEY, String(g)).catch(() => {});
-        return g;
-      } catch {
-        goalReadyRef.current = true;
-        return goalRef.current;
-      }
-    },
-    [isOnline]
-  );
-
-  const loadStreak = useCallback(async () => {
-    const uid = auth.currentUser?.uid;
-    if (!uid || !isOnline) return;
-    try {
-      const s = await getCurrentStreak(uid);
-      setStreakDays(s);
-    } catch {}
-  }, [isOnline]);
-
-  const loadWeeklyData = useCallback(
-    async (goalForCalc = goalRef.current) => {
-      const uid = auth.currentUser?.uid;
-      if (!uid || !isOnline) return;
-      try {
-        const data = await getWeeklySteps(uid);
-        setWeeklySteps(data);
-        const mappedHeights = data.map((s: number) => {
-          const p = (s / Math.max(1, goalForCalc)) * 100;
-          return p > 100 ? 100 : p;
-        });
-        setWeeklyHeights(mappedHeights);
-        setWeekLabels(getLast7DaysLabels());
-      } catch {}
-    },
-    [isOnline]
-  );
-
-  const syncBackendIfNeeded = useCallback(
-    async (currentSteps: number, force = false) => {
-      const uid = auth.currentUser?.uid;
-      if (!uid) return;
-      if (!isOnline) {
-        maybeShowOfflineToast("Deine Schritte werden lokal gespeichert.");
-        return;
-      }
-      const nowMs = Date.now();
-      const msSinceLast = nowMs - lastSyncAtMsRef.current;
-      const stepDelta = currentSteps - lastSyncedStepsRef.current;
-      const shouldSync = force || msSinceLast >= SYNC_INTERVAL_MS || stepDelta >= SYNC_MIN_STEP_DELTA;
-      if (!shouldSync) return;
-      try {
-        if (goalReadyRef.current) {
-          const res = await upsertDailyStepsAndDetectGoal(uid, currentSteps, goalRef.current);
-          if (res.goalJustReached) {
-            await playDailyGoalReachedFeedback();
-            await AsyncStorage.setItem("stepquest.buddy_reward_pending", "true");
-            showToast({
-              type: "success",
-              title: "Tagesziel erreicht",
-              message: `Du hast ${goalRef.current} Schritte geschafft.`,
-            });
-          }
-        }
-        await updateHighscoreIfBetter(uid, currentSteps);
-        const ach = await unlockAchievementsIfNeeded(uid, currentSteps);
-        if (ach.unlocked.length > 0) {
-          const names =
-            (ach as any).unlockedTitles && Array.isArray((ach as any).unlockedTitles)
-              ? (ach as any).unlockedTitles
-              : ach.unlocked;
-          showToast({ type: "success", title: "Erfolg freigeschaltet", message: names.join(" · ") });
-        }
-        lastSyncAtMsRef.current = nowMs;
-        lastSyncedStepsRef.current = currentSteps;
-        loadWeeklyData(goalRef.current).catch(() => {});
-        loadStreak().catch(() => {});
-      } catch {}
-    },
-    [isOnline, loadStreak, loadWeeklyData, maybeShowOfflineToast, showToast]
-  );
-
-  const setStepsAndPersist = useCallback(
-    (nextSteps: number, opts?: { forceSync?: boolean }) => {
-      const prev = stepsRef.current;
-      const g = goalRef.current;
-      setSteps(nextSteps);
-      stepsRef.current = nextSteps;
-      Promise.all([
-        AsyncStorage.setItem(STORAGE_DAY_KEY, dayKeyRef.current),
-        AsyncStorage.setItem(STORAGE_STEPS_KEY, String(nextSteps)),
-      ]).catch(() => {});
-      const uid = auth.currentUser?.uid;
-      const goalCrossed = Boolean(uid && goalReadyRef.current && prev < g && nextSteps >= g);
-      const force = Boolean(opts?.forceSync || goalCrossed);
-      syncBackendIfNeeded(nextSteps, force).catch(() => {});
-    },
-    [syncBackendIfNeeded]
-  );
-
-  const loadTodayFromStorage = useCallback(async () => {
-    const todayKey = getDayKey(new Date());
-    dayKeyRef.current = todayKey;
-    startOfDayRef.current = getStartOfDay(new Date());
-    const [storedDayKey, storedSteps] = await Promise.all([
-      AsyncStorage.getItem(STORAGE_DAY_KEY),
-      AsyncStorage.getItem(STORAGE_STEPS_KEY),
-    ]);
-    if (storedDayKey === todayKey && storedSteps) {
-      const parsed = Number(storedSteps);
-      if (Number.isFinite(parsed)) {
-        setSteps(parsed);
-        stepsRef.current = parsed;
-        return;
-      }
-    }
-    setSteps(0);
-    stepsRef.current = 0;
-    await Promise.all([
-      AsyncStorage.setItem(STORAGE_DAY_KEY, todayKey),
-      AsyncStorage.setItem(STORAGE_STEPS_KEY, "0"),
-    ]);
-  }, []);
-
-  const checkMidnightResetIfNeeded = useCallback(async () => {
-    const nowKey = getDayKey(new Date());
-    if (nowKey === dayKeyRef.current) return;
-    dayKeyRef.current = nowKey;
-    startOfDayRef.current = getStartOfDay(new Date());
-    lastSensorStepsRef.current = null;
-    lastSystemStepsRef.current = null;
-    lastSystemChangedMsRef.current = 0;
-    setStepsAndPersist(0, { forceSync: true });
-    const g = await loadGoal();
-    loadWeeklyData(g).catch(() => {});
-    loadStreak().catch(() => {});
-  }, [loadGoal, loadStreak, loadWeeklyData, setStepsAndPersist]);
-
-  const stopSensors = useCallback(() => {
-    pedometerSubRef.current?.remove();
-    pedometerSubRef.current = null;
-    if (pollingTimerRef.current) {
-      clearInterval(pollingTimerRef.current);
-      pollingTimerRef.current = null;
-    }
-  }, []);
-
-  const startWatchStepCount = useCallback(async () => {
-    pedometerSubRef.current?.remove();
-    pedometerSubRef.current = Pedometer.watchStepCount((result) => {
-      lastAnyUpdateMsRef.current = Date.now();
-      if (lastSensorStepsRef.current === null) {
-        lastSensorStepsRef.current = result.steps;
-        return;
-      }
-      const delta = result.steps - lastSensorStepsRef.current;
-      lastSensorStepsRef.current = result.steps;
-      if (delta <= 0 || delta > 5000) return;
-      const next = stepsRef.current + delta;
-      setStepsAndPersist(next);
-    });
-  }, [setStepsAndPersist]);
-
-  const ensurePedometerPermission = useCallback(async () => {
-    const available = await Pedometer.isAvailableAsync();
-    if (!available) {
-      showToast({
-        type: "info",
-        title: "Schrittzähler nicht verfügbar",
-        message: "Dein Gerät unterstützt keinen Pedometer.",
-      });
-      return false;
-    }
-    const perm = await Pedometer.requestPermissionsAsync();
-    if (!perm.granted) {
-      showToast({
-        type: "info",
-        title: "Berechtigung fehlt",
-        message: "Erlaube den Zugriff auf den Schrittzähler in den Systemeinstellungen.",
-      });
-      return false;
-    }
-    return true;
-  }, [showToast]);
-
-  const start = useCallback(async () => {
-    if (!pedometerEnabled) {
-      showToast({
-        type: "info",
-        title: "Schrittzähler deaktiviert",
-        message: "Aktiviere den Schrittzähler im Profil, um Schritte automatisch zu erfassen.",
-      });
-      stopSensors();
-      return;
-    }
-    const ok = await ensurePedometerPermission();
-    if (!ok) return;
-    await startWatchStepCount();
-    if (pollingTimerRef.current) clearInterval(pollingTimerRef.current);
-    pollingTimerRef.current = setInterval(() => {
-      checkMidnightResetIfNeeded().catch(() => {});
-    }, POLL_INTERVAL_MS);
-  }, [checkMidnightResetIfNeeded, ensurePedometerPermission, pedometerEnabled, showToast, startWatchStepCount, stopSensors]);
-
+  /**
+   * ==========================================================================
+   * Refresh / Screen-Fokus
+   * ==========================================================================
+   */
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -497,6 +804,7 @@ export default function Home() {
         maybeShowOfflineToast("Aktualisieren ist offline nicht möglich.");
         return;
       }
+
       const g = await loadGoal();
       await Promise.all([loadWeeklyData(g), loadStreak(), loadLocalSettings()]);
     } finally {
@@ -508,27 +816,45 @@ export default function Home() {
     useCallback(() => {
       (async () => {
         await loadLocalSettings();
+
+        // Offline: nur lokale Settings setzen, keine Backend Calls.
         if (!isOnline) return;
+
         const g = await loadGoal();
         await Promise.all([loadWeeklyData(g), loadStreak()]);
       })().catch(() => {});
     }, [isOnline, loadGoal, loadLocalSettings, loadWeeklyData, loadStreak])
   );
 
+  /**
+   * Initialer Start:
+   * - Settings + lokale Schritte laden
+   * - Ziel/Woche/Streak laden
+   * - Sensoren starten
+   */
   useEffect(() => {
     (async () => {
       await loadLocalSettings();
       await loadTodayFromStorage();
+
       const g = await loadGoal();
       await Promise.all([loadWeeklyData(g), loadStreak()]);
+
       await start();
     })().catch(() => {});
+
     return () => {
       stopSensors();
       stopGpsTracking();
     };
+    // bewusst ohne dependencies, weil das "initial boot" sein soll
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /**
+   * Wenn der Nutzer den Schrittzähler in den Settings deaktiviert/aktiviert,
+   * starten/stoppen wir die Sensoren entsprechend.
+   */
   useEffect(() => {
     if (!pedometerEnabled) {
       stopSensors();
@@ -537,6 +863,11 @@ export default function Home() {
     start().catch(() => {});
   }, [pedometerEnabled, start, stopSensors]);
 
+  /**
+   * ==========================================================================
+   * UI
+   * ==========================================================================
+   */
   return (
     <ScrollView
       style={styles.container}
@@ -544,20 +875,19 @@ export default function Home() {
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
     >
       <View style={styles.headerSpacer} />
-      
-      {/* --- NEUER HEADER MIT LOGO (passend zum Screenshot) --- */}
+
+      {/* Header (wie andere Pages) */}
       <View style={styles.headerRow}>
-         <LinearGradient
-            colors={["#5b72ff", "#8b5cf6"]}
-            style={styles.logoContainer}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-         >
-            <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
-         </LinearGradient>
-         <Text style={styles.appTitle}>StepQuest</Text>
+        <LinearGradient
+          colors={["#5b72ff", "#8b5cf6"]}
+          style={styles.logoContainer}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+        >
+          <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
+        </LinearGradient>
+        <Text style={styles.appTitle}>StepQuest</Text>
       </View>
-      {/* --------------------------------------------------- */}
 
       {!isOnline && (
         <View style={styles.offlineBanner}>
@@ -574,12 +904,14 @@ export default function Home() {
               <Ionicons name="close" size={18} color="#334155" />
             </TouchableOpacity>
           </View>
+
           <Text style={styles.hintText}>
             Hintergrundzähler läuft. Starte das Training unten für präzises GPS-Tracking.
           </Text>
         </View>
       )}
 
+      {/* Hauptkarte: Schritte + Ziel */}
       <LinearGradient colors={["#5b72ff", "#8b5cf6"]} style={styles.mainCard}>
         <View style={styles.cardHeader}>
           <Text style={styles.cardLabel}>Heutige Schritte</Text>
@@ -597,6 +929,7 @@ export default function Home() {
         </View>
       </LinearGradient>
 
+      {/* Kleine KPI Karten */}
       <View style={styles.statsRow}>
         <View style={styles.miniCard}>
           <View style={[styles.miniIconBg, { backgroundColor: "#eff6ff" }]}>
@@ -617,6 +950,7 @@ export default function Home() {
 
       <Text style={styles.sectionTitle}>Wochenübersicht</Text>
 
+      {/* Wochenchart */}
       <View style={styles.weeklyCard}>
         <View style={StyleSheet.absoluteFill}>
           <View style={styles.gridLineTop} />
@@ -629,6 +963,7 @@ export default function Home() {
             const heightVal = Math.max(weeklyHeights[i] || 0, 5);
             const isSelected = selectedBarIndex === i;
             const rawSteps = weeklySteps[i] || 0;
+
             const barColor = weeklyHeights[i] >= 95 ? "#10b981" : "#8b5cf6";
 
             return (
@@ -644,14 +979,20 @@ export default function Home() {
                     <View style={styles.tooltipArrow} />
                   </View>
                 )}
+
                 <View style={styles.barTrack}>
                   <View
                     style={[
                       styles.barFill,
-                      { height: `${heightVal}%`, backgroundColor: barColor, opacity: isSelected ? 1 : 0.85 },
+                      {
+                        height: `${heightVal}%`,
+                        backgroundColor: barColor,
+                        opacity: isSelected ? 1 : 0.85,
+                      },
                     ]}
                   />
                 </View>
+
                 <Text style={[styles.dayLabel, isSelected && styles.dayLabelSelected]}>{day}</Text>
               </TouchableOpacity>
             );
@@ -666,6 +1007,7 @@ export default function Home() {
         </View>
       </View>
 
+      {/* GPS Training Button */}
       <TouchableOpacity
         style={[styles.startTrainingButton, styles.peekButton]}
         onPress={() => {
@@ -689,6 +1031,7 @@ export default function Home() {
 
       <View style={{ height: 60 }} />
 
+      {/* GPS Training Modal */}
       <Modal visible={isTracking} animationType="slide" presentationStyle="pageSheet">
         <View style={styles.modalContainer}>
           <Text style={styles.modalTitle}>Aktives Training</Text>
@@ -701,14 +1044,17 @@ export default function Home() {
                   <Text style={styles.sensorLabel}>Geschwindigkeit:</Text>
                   <Text style={styles.sensorValue}>{gpsData.speed.toFixed(1)} km/h</Text>
                 </View>
+
                 <View style={styles.sensorRow}>
                   <Text style={styles.sensorLabel}>Distanz (GPS):</Text>
                   <Text style={styles.sensorValue}>{gpsData.distance.toFixed(2)} km</Text>
                 </View>
+
                 <View style={styles.sensorRow}>
                   <Text style={styles.sensorLabel}>Schritte:</Text>
                   <Text style={[styles.sensorValue, { color: "#5b72ff" }]}>{steps}</Text>
                 </View>
+
                 <View style={styles.sensorRow}>
                   <Text style={styles.sensorLabel}>Genauigkeit:</Text>
                   <Text style={styles.sensorValue}>+/- {gpsData.accuracy.toFixed(1)} m</Text>
@@ -731,36 +1077,35 @@ export default function Home() {
   );
 }
 
+/**
+ * ============================================================================
+ * Styles
+ * ============================================================================
+ */
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
-  
+
   headerSpacer: { height: 60 },
-  
-  // --- HEADER ROW STYLES ---
-  headerRow: { 
-     flexDirection: 'row', 
-     alignItems: 'center', 
-     marginLeft: 22, 
-     marginBottom: 10 
+
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginLeft: 22,
+    marginBottom: 10,
   },
   logoContainer: {
-     width: 38,
-     height: 38,
-     borderRadius: 12,
-     alignItems: 'center',
-     justifyContent: 'center',
-     marginRight: 12,
-     shadowColor: "#5b72ff",
-     shadowOpacity: 0.3,
-     shadowRadius: 5,
-     elevation: 4
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+    shadowColor: "#5b72ff",
+    shadowOpacity: 0.3,
+    shadowRadius: 5,
+    elevation: 4,
   },
-  appTitle: { 
-     fontSize: 28, 
-     fontWeight: "900", 
-     color: "#1e293b" 
-  },
-  // -------------------------
+  appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b" },
 
   offlineBanner: {
     marginHorizontal: 20,
@@ -807,30 +1152,6 @@ const styles = StyleSheet.create({
   progressBarFill: { height: 8, backgroundColor: "white", borderRadius: 4 },
   progressPercent: { color: "white", fontWeight: "700", fontSize: 12 },
 
-  startTrainingButton: {
-    marginHorizontal: 20,
-    marginBottom: 20,
-    shadowColor: "#10b981",
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 5,
-  },
-
-  peekButton: {
-    marginBottom: -28,
-  },
-
-  trainingGradient: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    paddingVertical: 16,
-    borderRadius: 20,
-    gap: 10,
-  },
-  trainingButtonText: { color: "white", fontWeight: "800", fontSize: 16 },
-
   statsRow: { flexDirection: "row", justifyContent: "space-between", marginHorizontal: 20, marginBottom: 20 },
   miniCard: {
     flex: 0.48,
@@ -853,6 +1174,7 @@ const styles = StyleSheet.create({
   miniLabel: { fontSize: 12, color: "#64748b", fontWeight: "500" },
 
   sectionTitle: { fontSize: 18, fontWeight: "700", color: "#1e293b", marginLeft: 22, marginBottom: 12 },
+
   weeklyCard: {
     marginHorizontal: 20,
     backgroundColor: "white",
@@ -921,6 +1243,27 @@ const styles = StyleSheet.create({
   },
   weeklyFooterText: { color: "#64748b", fontSize: 13, fontWeight: "500" },
   weeklyFooterValue: { color: "#1e293b", fontWeight: "800", fontSize: 14 },
+
+  startTrainingButton: {
+    marginHorizontal: 20,
+    marginBottom: 20,
+    shadowColor: "#10b981",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 5,
+  },
+  peekButton: { marginBottom: -28 },
+
+  trainingGradient: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 16,
+    borderRadius: 20,
+    gap: 10,
+  },
+  trainingButtonText: { color: "white", fontWeight: "800", fontSize: 16 },
 
   modalContainer: { flex: 1, paddingTop: 60, paddingHorizontal: 30, backgroundColor: "#f8fafc" },
   modalTitle: { fontSize: 24, fontWeight: "900", color: "#1e293b", textAlign: "center", marginBottom: 10 },

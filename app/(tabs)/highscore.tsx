@@ -1,15 +1,24 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from "react-native";
+
 import NetInfo from "@react-native-community/netinfo";
 import { useFocusEffect } from "expo-router";
+import { Ionicons } from "@expo/vector-icons";
+import { LinearGradient } from "expo-linear-gradient";
 import { collection, doc, getCountFromServer, getDoc } from "firebase/firestore";
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 
 import { showToast } from "../../src/components/ToastProvider";
 import { getLeaderboard } from "../../src/services/db";
 import { auth, db } from "../../src/services/firebase";
 
 /**
- * Datentyp für eine Ranglisten-Zeile.
+ * ============================================================================
+ * Types
+ * ============================================================================
+ * Eine Ranglisten-Zeile besteht aus:
+ * - uid: eindeutige User-ID (Primärschlüssel)
+ * - bestDailySteps: Bestwert (optional, falls noch kein Score existiert)
+ * - username: Anzeigename (optional, wird nachgeladen)
  */
 type Row = {
   uid: string;
@@ -18,39 +27,107 @@ type Row = {
 };
 
 /**
+ * ============================================================================
+ * Constants
+ * ============================================================================
+ */
+const OFFLINE_TOAST_COOLDOWN_MS = 10_000;
+const TOP_LIMIT = 50;
+
+/**
+ * ============================================================================
  * Highscore Screen
+ * ============================================================================
+ * Aufgaben dieses Screens:
+ * - Online Status beobachten (NetInfo)
+ * - Top 50 Scores laden (getLeaderboard)
+ * - Usernames zu den Scores anreichern (users/{uid})
+ * - Gesamtanzahl Nutzer/Einträge ermitteln (count scores)
+ * - Eigene Position bestimmen (falls nicht in Top 50, eigenes Doc separat laden)
+ *
+ * Wichtige Design-Entscheidungen:
+ * - Offline: Kein Load, stattdessen klare Fehlermeldung
+ * - Race-Condition Schutz: loadSeqRef + isMountedRef
  */
 export default function Highscore() {
+  /**
+   * ==========================================================================
+   * State
+   * ==========================================================================
+   */
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorText, setErrorText] = useState<string | null>(null);
+
   const [totalUsers, setTotalUsers] = useState(0);
   const [myRank, setMyRank] = useState<number | null>(null);
   const [myData, setMyData] = useState<Row | null>(null);
+
   const [isOnline, setIsOnline] = useState(true);
 
+  /**
+   * ==========================================================================
+   * Refs (Guards / Throttling)
+   * ==========================================================================
+   */
   const isMountedRef = useRef(true);
-  const loadSeqRef = useRef(0);
-  const lastOfflineToastAtRef = useRef(0);
-  const OFFLINE_TOAST_COOLDOWN_MS = 10_000;
 
+  /**
+   * Jede neue Load-Operation erhöht die Sequenz.
+   * Nur die letzte Sequenz darf State setzen, um "alte" Antworten zu ignorieren.
+   */
+  const loadSeqRef = useRef(0);
+
+  /**
+   * Offline-Toast wird gedrosselt, um UI-Spam zu vermeiden.
+   */
+  const lastOfflineToastAtRef = useRef(0);
+
+  /**
+   * ==========================================================================
+   * Auth (aktueller User)
+   * ==========================================================================
+   */
+  const myUid = auth.currentUser?.uid ?? null;
+
+  /**
+   * ==========================================================================
+   * Online Status (NetInfo)
+   * ==========================================================================
+   * Best effort:
+   * - isInternetReachable kann undefined sein, daher Fallback auf isConnected.
+   */
   useEffect(() => {
     isMountedRef.current = true;
+
     NetInfo.fetch()
       .then((state) => {
         const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
         if (isMountedRef.current) setIsOnline(online);
       })
-      .catch(() => { if (isMountedRef.current) setIsOnline(true); });
+      .catch(() => {
+        // Fallback: lieber "online" annehmen als Screen zu blockieren.
+        if (isMountedRef.current) setIsOnline(true);
+      });
 
     const unsubscribe = NetInfo.addEventListener((state) => {
       const online = (state.isInternetReachable ?? state.isConnected ?? true) === true;
       if (isMountedRef.current) setIsOnline(online);
     });
 
-    return () => { isMountedRef.current = false; unsubscribe(); };
+    return () => {
+      isMountedRef.current = false;
+      unsubscribe();
+    };
   }, []);
 
+  /**
+   * ==========================================================================
+   * Helper: Username Lookup
+   * ==========================================================================
+   * Wir laden usernames separat aus "users/{uid}", weil die Rangliste typischerweise
+   * nur Scores enthält.
+   */
   const enrichWithUsernames = useCallback(async (baseRows: Row[]): Promise<Row[]> => {
     const uids = Array.from(new Set(baseRows.map((r) => r.uid)));
     if (uids.length === 0) return baseRows;
@@ -74,6 +151,46 @@ export default function Highscore() {
     return baseRows.map((r) => ({ ...r, username: byUid[r.uid] ?? undefined }));
   }, []);
 
+  /**
+   * ==========================================================================
+   * Helper: Name & Initials
+   * ==========================================================================
+   */
+  const formatName = useCallback(
+    (row: Row, isMe: boolean) => {
+      if (isMe) return "Du";
+      if (row.username && row.username.trim()) return row.username.trim();
+      return `User ${row.uid.substring(0, 4)}`;
+    },
+    []
+  );
+
+  const getInitials = useCallback((row: Row) => {
+    const source = row.username && row.username.trim() ? row.username.trim() : row.uid;
+    const cleaned = source.replace(/\s+/g, " ").trim();
+    const parts = cleaned.split(" ");
+
+    if (parts.length >= 2) {
+      const a = parts[0]?.[0] ?? "";
+      const b = parts[1]?.[0] ?? "";
+      return (a + b).toUpperCase();
+    }
+    return cleaned.substring(0, 2).toUpperCase();
+  }, []);
+
+  /**
+   * ==========================================================================
+   * Load Logic
+   * ==========================================================================
+   * Ablauf:
+   * 1) Offline -> Fehlerstate setzen, Toast drosseln
+   * 2) Top 50 laden
+   * 3) Usernames anreichern
+   * 4) Total Count aus scores zählen
+   * 5) Eigene Position bestimmen:
+   *    - falls in Top 50: myRank sofort
+   *    - sonst: eigenes scores/{uid} laden (für Sticky Footer)
+   */
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
 
@@ -83,6 +200,7 @@ export default function Highscore() {
       fn();
     };
 
+    // Offline: keine Firestore Calls, stattdessen stabile Fehleranzeige.
     if (!isOnline) {
       safeSetState(() => {
         setLoading(false);
@@ -113,19 +231,25 @@ export default function Highscore() {
     try {
       const myUidNow = auth.currentUser?.uid ?? null;
 
-      const topDataRaw = await getLeaderboard(50);
+      // 1) Top 50 Scores laden (Backend-Service kapselt Query-Details).
+      const topDataRaw = await getLeaderboard(TOP_LIMIT);
+
+      // 2) Namen nachladen (Firestore users/{uid}).
       const topData = await enrichWithUsernames(topDataRaw);
 
-      safeSetState(() => { setRows(topData); });
+      safeSetState(() => setRows(topData));
 
+      // 3) Gesamtanzahl "scores" ermitteln (Server-side Count).
       try {
         const coll = collection(db, "scores");
         const snapshot = await getCountFromServer(coll);
-        safeSetState(() => { setTotalUsers(snapshot.data().count); });
+        safeSetState(() => setTotalUsers(snapshot.data().count));
       } catch {
-        safeSetState(() => { setTotalUsers(0); });
+        // Count ist nice-to-have, deshalb fallback ohne Fehler.
+        safeSetState(() => setTotalUsers(0));
       }
 
+      // 4) Eigene Position in Top 50 prüfen.
       const myIndex = topData.findIndex((r) => r.uid === myUidNow);
       if (myIndex !== -1) {
         safeSetState(() => {
@@ -135,24 +259,27 @@ export default function Highscore() {
         return;
       }
 
-      safeSetState(() => { setMyRank(null); });
+      // 5) Nicht in Top 50: Rank unbekannt, aber wir zeigen optional eigenen Score.
+      safeSetState(() => setMyRank(null));
 
       if (!myUidNow) {
-        safeSetState(() => { setMyData(null); });
+        safeSetState(() => setMyData(null));
         return;
       }
 
+      // 6) Eigenes Score-Doc laden (für Sticky Footer).
       try {
         const myDocRef = doc(db, "scores", myUidNow);
         const mySnap = await getDoc(myDocRef);
 
         if (!mySnap.exists()) {
-          safeSetState(() => { setMyData(null); });
+          safeSetState(() => setMyData(null));
           return;
         }
 
         const baseMy: Row = { uid: myUidNow, ...(mySnap.data() as any) };
 
+        // Optional: Username des aktuellen Users nachladen, damit Footer sauber aussieht.
         try {
           const uref = doc(db, "users", myUidNow);
           const usnap = await getDoc(uref);
@@ -162,10 +289,10 @@ export default function Highscore() {
             setMyData({ ...baseMy, username: typeof uname === "string" ? uname : undefined });
           });
         } catch {
-          safeSetState(() => { setMyData(baseMy); });
+          safeSetState(() => setMyData(baseMy));
         }
       } catch {
-        safeSetState(() => { setMyData(null); });
+        safeSetState(() => setMyData(null));
       }
     } catch {
       safeSetState(() => {
@@ -182,34 +309,24 @@ export default function Highscore() {
         message: "Die Rangliste konnte nicht geladen werden. Bitte versuche es später erneut.",
       });
     } finally {
-      safeSetState(() => { setLoading(false); });
+      safeSetState(() => setLoading(false));
     }
   }, [enrichWithUsernames, isOnline]);
 
+  /**
+   * Bei Tab-Fokus neu laden, damit die Rangliste aktuell bleibt.
+   */
   useFocusEffect(
-    useCallback(() => { load().catch(() => {}); }, [load])
+    useCallback(() => {
+      load().catch(() => {});
+    }, [load])
   );
 
-  const myUid = auth.currentUser?.uid ?? null;
-
-  const formatName = (row: Row, isMe: boolean) => {
-    if (isMe) return "Du";
-    if (row.username && row.username.trim()) return row.username.trim();
-    return "User " + row.uid.substring(0, 4);
-  };
-
-  const getInitials = (row: Row) => {
-    const source = row.username && row.username.trim() ? row.username.trim() : row.uid;
-    const cleaned = source.replace(/\s+/g, " ").trim();
-    const parts = cleaned.split(" ");
-    if (parts.length >= 2) {
-      const a = parts[0]?.[0] ?? "";
-      const b = parts[1]?.[0] ?? "";
-      return (a + b).toUpperCase();
-    }
-    return cleaned.substring(0, 2).toUpperCase();
-  };
-
+  /**
+   * ==========================================================================
+   * UI: Loading / Error
+   * ==========================================================================
+   */
   if (loading) {
     return (
       <View style={styles.center}>
@@ -235,21 +352,49 @@ export default function Highscore() {
     );
   }
 
+  /**
+   * ==========================================================================
+   * Podium Daten
+   * ==========================================================================
+   */
   const first = rows[0] || null;
   const second = rows[1] || null;
   const third = rows[2] || null;
+
+  // Die Liste zeigt nur Plätze ab Rang 4, da 1-3 im Podium sind.
   const listData = rows.slice(3);
 
-  const PodiumItem = ({ item, rank, color, height }: { item: Row | null; rank: number; color: string; height: number }) => {
+  /**
+   * PodiumItem ist eine reine UI-Komponente.
+   * - item kann null sein (wenn weniger als 3 Einträge vorhanden sind).
+   */
+  const PodiumItem = ({
+    item,
+    rank,
+    color,
+    height,
+  }: {
+    item: Row | null;
+    rank: number;
+    color: string;
+    height: number;
+  }) => {
     if (!item) return <View style={{ width: 90 }} />;
-    const isMe = myUid && item.uid === myUid;
+
+    const isMe = Boolean(myUid && item.uid === myUid);
+
     return (
       <View style={styles.podiumColumn}>
         <View style={[styles.avatarBox, { backgroundColor: color }]}>
           <Text style={styles.avatarText}>{getInitials(item)}</Text>
         </View>
-        <Text style={styles.podiumName} numberOfLines={1}>{formatName(item, !!isMe)}</Text>
+
+        <Text style={styles.podiumName} numberOfLines={1}>
+          {formatName(item, isMe)}
+        </Text>
+
         <Text style={styles.podiumSteps}>{item.bestDailySteps ?? 0}</Text>
+
         <View style={[styles.podiumBar, { backgroundColor: color, height }]}>
           <Text style={styles.podiumRank}>#{rank}</Text>
         </View>
@@ -257,9 +402,13 @@ export default function Highscore() {
     );
   };
 
+  /**
+   * ==========================================================================
+   * UI: Main
+   * ==========================================================================
+   */
   return (
     <View style={styles.container}>
-      
       <FlatList
         data={listData}
         keyExtractor={(item) => item.uid}
@@ -267,25 +416,37 @@ export default function Highscore() {
         showsVerticalScrollIndicator={false}
         ListHeaderComponent={() => (
           <View>
-            
-            {/* --- NEUER HEADER START --- */}
+            {/* Header (wie Home/Profile) */}
             <View style={styles.headerSpacer} />
-            <Text style={styles.appTitle}>StepQuest</Text>
+
+            <View style={styles.headerRow}>
+              <LinearGradient
+                colors={["#5b72ff", "#8b5cf6"]}
+                style={styles.logoContainer}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+              >
+                <Ionicons name="footsteps" size={18} color="white" style={{ transform: [{ rotate: "-15deg" }] }} />
+              </LinearGradient>
+
+              <Text style={styles.appTitle}>StepQuest</Text>
+            </View>
 
             <View style={styles.subHeader}>
               <Text style={styles.subHeaderTitle}>Rangliste</Text>
               <Text style={styles.subHeaderSubtitle}>Diese Woche</Text>
             </View>
-            {/* --- NEUER HEADER ENDE --- */}
 
+            {/* Podium */}
             <View style={styles.podiumContainer}>
               <PodiumItem item={second} rank={2} color="#A0A0A0" height={100} />
               <PodiumItem item={first} rank={1} color="#FFD700" height={130} />
               <PodiumItem item={third} rank={3} color="#CD7F32" height={80} />
             </View>
 
+            {/* List Header */}
             <View style={styles.listHeaderRow}>
-              <Text style={styles.listTitle}>Top 50</Text>
+              <Text style={styles.listTitle}>Top {TOP_LIMIT}</Text>
               <View style={styles.myRankContainer}>
                 <Text style={styles.myRankText}>
                   (Du: {myRank ? `#${myRank}` : "-"} / {totalUsers})
@@ -295,21 +456,25 @@ export default function Highscore() {
           </View>
         )}
         renderItem={({ item, index }) => {
+          // +4, weil index 0 Rang 4 entspricht (Podium 1-3 ist ausgelagert).
           const realRank = index + 4;
-          const isMe = myUid && item.uid === myUid;
+          const isMe = Boolean(myUid && item.uid === myUid);
 
           return (
             <View style={[styles.cardItem, isMe && styles.cardItemMe]}>
               <View style={styles.rankCircle}>
                 <Text style={styles.rankText}>{realRank}</Text>
               </View>
+
               <View style={styles.avatarSmall}>
                 <Text style={styles.avatarSmallText}>{getInitials(item)}</Text>
               </View>
+
               <View style={styles.infoCol}>
-                <Text style={styles.nameText}>{formatName(item, !!isMe)}</Text>
+                <Text style={styles.nameText}>{formatName(item, isMe)}</Text>
                 <Text style={styles.stepsLabel}>Schritte</Text>
               </View>
+
               <View style={{ alignItems: "flex-end" }}>
                 <Text style={styles.scoreText}>{item.bestDailySteps ?? 0}</Text>
               </View>
@@ -318,18 +483,21 @@ export default function Highscore() {
         }}
       />
 
+      {/* Sticky Footer zeigt den eigenen Stand, auch wenn nicht in Top 50 */}
       {myData && (
         <View style={styles.stickyFooter}>
           <View style={styles.footerContent}>
             <View style={styles.rankCircleFooter}>
               <Text style={styles.rankTextFooter}>{myRank ? `#${myRank}` : "-"}</Text>
             </View>
+
             <View style={styles.footerInfo}>
               <Text style={styles.footerLabel}>Dein aktueller Stand</Text>
               <Text style={styles.footerName}>
                 Du (Platz {myRank ? myRank : "?"} von {totalUsers})
               </Text>
             </View>
+
             <Text style={styles.footerScore}>{myData.bestDailySteps ?? 0}</Text>
           </View>
         </View>
@@ -338,8 +506,14 @@ export default function Highscore() {
   );
 }
 
+/**
+ * ============================================================================
+ * Styles
+ * ============================================================================
+ */
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#fcfcfc" },
+
   center: { flex: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 24 },
   loadingText: { marginTop: 10, color: "#64748b" },
 
@@ -350,14 +524,37 @@ const styles = StyleSheet.create({
   retryButtonDisabled: { opacity: 0.6 },
   retryButtonText: { color: "#fff", fontSize: 14, fontWeight: "700" },
 
-  // --- STYLES ANGEPASST AN BUDDY.TSX ---
+  /**
+   * Header Styles (wie Home/Profile)
+   */
   headerSpacer: { height: 60 },
-  appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b", marginLeft: 22, marginBottom: 10 },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginLeft: 22,
+    marginBottom: 10,
+  },
+  logoContainer: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+    shadowColor: "#5b72ff",
+    shadowOpacity: 0.3,
+    shadowRadius: 5,
+    elevation: 4,
+  },
+  appTitle: { fontSize: 28, fontWeight: "900", color: "#1e293b" },
+
   subHeader: { alignItems: "center", marginBottom: 20 },
   subHeaderTitle: { fontSize: 20, fontWeight: "700", color: "#1e293b", marginBottom: 4 },
   subHeaderSubtitle: { fontSize: 13, color: "#64748b" },
-  // -------------------------------------
 
+  /**
+   * Podium
+   */
   podiumContainer: {
     flexDirection: "row",
     justifyContent: "center",
@@ -367,6 +564,7 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   podiumColumn: { alignItems: "center", width: 90, justifyContent: "flex-end" },
+
   avatarBox: {
     width: 50,
     height: 50,
@@ -380,8 +578,10 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   avatarText: { color: "#fff", fontWeight: "bold", fontSize: 16 },
+
   podiumName: { fontSize: 13, fontWeight: "bold", color: "#64748b", marginBottom: 2 },
   podiumSteps: { fontSize: 12, color: "#94a3b8", marginBottom: 6 },
+
   podiumBar: {
     width: "100%",
     borderTopLeftRadius: 10,
@@ -396,6 +596,9 @@ const styles = StyleSheet.create({
   },
   podiumRank: { color: "#fff", fontWeight: "900", fontSize: 28, opacity: 0.9 },
 
+  /**
+   * List Header Row
+   */
   listHeaderRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -412,6 +615,9 @@ const styles = StyleSheet.create({
   },
   myRankText: { fontSize: 12, fontWeight: "600", color: "#64748b" },
 
+  /**
+   * List Items
+   */
   cardItem: {
     flexDirection: "row",
     alignItems: "center",
@@ -428,8 +634,10 @@ const styles = StyleSheet.create({
     borderColor: "#f0f0f0",
   },
   cardItemMe: { borderColor: "#4F8EF7", borderWidth: 2, backgroundColor: "#F4F9FF" },
+
   rankCircle: { width: 30, marginRight: 8, alignItems: "center" },
   rankText: { fontSize: 16, fontWeight: "bold", color: "#94a3b8" },
+
   avatarSmall: {
     width: 42,
     height: 42,
@@ -440,11 +648,15 @@ const styles = StyleSheet.create({
     marginRight: 14,
   },
   avatarSmallText: { fontWeight: "bold", color: "#64748b", fontSize: 14 },
+
   infoCol: { flex: 1 },
   nameText: { fontSize: 15, fontWeight: "700", color: "#1e293b" },
   stepsLabel: { fontSize: 12, color: "#94a3b8" },
   scoreText: { fontSize: 18, fontWeight: "900", color: "#1e293b" },
 
+  /**
+   * Sticky Footer
+   */
   stickyFooter: {
     position: "absolute",
     bottom: 20,
@@ -460,6 +672,7 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 5 },
   },
   footerContent: { flexDirection: "row", alignItems: "center" },
+
   rankCircleFooter: {
     width: 40,
     height: 40,
@@ -470,8 +683,10 @@ const styles = StyleSheet.create({
     marginRight: 12,
   },
   rankTextFooter: { color: "#fff", fontWeight: "bold", fontSize: 14 },
+
   footerInfo: { flex: 1 },
   footerLabel: { color: "#94a3b8", fontSize: 11, fontWeight: "600", textTransform: "uppercase" },
   footerName: { color: "#fff", fontSize: 15, fontWeight: "bold" },
+
   footerScore: { color: "#4F8EF7", fontSize: 22, fontWeight: "900" },
 });
